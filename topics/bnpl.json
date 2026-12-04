@@ -1,0 +1,1923 @@
+{
+  "topic": "bnpl",
+  "title": "BNPL (Buy now, pay later)",
+  "generated": "4 Dec 2026",
+  "lede": "How a cash agent books a flight paying only part of the fare now and the rest by a due date: the rules that price it (udaan), the booking that carries it (aarakshan), the payments (lenden), the screens (gaganyan, karyalay) and the collection job. For developers and PMs new to the feature. Read the TL;DR first: BNPL is built but not live.",
+  "sources": [
+    {
+      "repo": "udaan",
+      "ref": "origin/staging",
+      "commit": "e5b4157b"
+    },
+    {
+      "repo": "aarakshan",
+      "ref": "origin/staging",
+      "commit": "43d5886f"
+    },
+    {
+      "repo": "lenden",
+      "ref": "origin/staging",
+      "commit": "a8aa051"
+    },
+    {
+      "repo": "pehchan",
+      "ref": "origin/staging",
+      "commit": "e6551f0"
+    },
+    {
+      "repo": "gaganyan",
+      "ref": "origin/staging",
+      "commit": "84f7e758"
+    },
+    {
+      "repo": "karyalay",
+      "ref": "origin/staging",
+      "commit": "c6c4dfd5"
+    },
+    {
+      "repo": "sharedComponentsUI",
+      "ref": "origin/uat",
+      "commit": "53f2e4a"
+    },
+    {
+      "repo": "sandesh",
+      "ref": "origin/staging",
+      "commit": "ac77900"
+    },
+    {
+      "repo": "bolt",
+      "ref": "origin/uat",
+      "commit": "infra/STACK_GUIDE.md"
+    },
+    {
+      "repo": "aag",
+      "ref": "origin/main",
+      "commit": "apierror codes"
+    }
+  ],
+  "glossary": {
+    "BNPL": "Buy now, pay later. A per-booking option: the agent pays a **first payment** when booking and the **remaining amount** by a **due date**.",
+    "agent": "A travel agency that logs in to gaganyan and books flights for its customers. Pays AirIQ from its lenden account.",
+    "cash agent": "An agent with a credit limit of 0. Spends only their own money. The only kind of agent BNPL is offered to.",
+    "credit agent": "An agent with a credit limit above 0. Never offered BNPL: they already book now and pay later through credit.",
+    "limit in force": "The agent's credit limit plus any temporary credit whose end time hasn't passed. BNPL is offered only while this is 0. lenden `POST /internal/credit/limit-in-force`.",
+    "temporary credit": "Extra spending headroom staff grant for a set time. A BNPL-applicable agent can never get it (error 4342).",
+    "BNPL-applicable": "Staff flag on the agent: pehchan `users.metadata.isbnplapplicable`, also a JWT claim. Turns on the BNPL screens in gaganyan and blocks temporary credit. The backend does not check it before taking a BNPL payment.",
+    "first payment": "What the agent pays at booking when choosing BNPL. Set by the BNPL rule as a fixed amount or a percentage. Stored as `bnpl.firstpayment` (rupees).",
+    "remaining amount": "What is still owed on a BNPL booking: net fare − first payment − any part payments. Stored as `bnpl.remainingamount` (rupees). 0 means fully paid.",
+    "part payment": "A payment the agent makes towards a BNPL booking before the due date. Any size up to the remaining amount, as many as they like.",
+    "due date": "When the remaining amount must be paid. `bnpl.paymentduedate`, an RFC3339 UTC time worked out by udaan: the earlier of booking + max credit days and the cancellation-slab boundary − buffer.",
+    "BNPL fee": "A charge for using BNPL, from the BNPL rule (fixed or %). udaan adds it to `totalfare` at search. Shown to the agent only when they opt for BNPL.",
+    "buffer": "Hours before the cancellation-slab boundary by which the agent must pay. Set on the BNPL rule.",
+    "max credit days": "The longest the agent may wait to pay, counted from booking. Set on the BNPL rule.",
+    "cancellation slab": "A window before departure with a fixed cancellation charge, from the fare rule (e.g. 72 h to 4 h before: ₹3,500). Charges step up as departure nears.",
+    "fare rule": "udaan rule that holds an airline fare's cancellation and change charges. BNPL reads its cancellation slabs.",
+    "cancellation charge": "The slab charge that applies when the booking is made. Stored as `bnpl.cancellationcharges` and taken if the booking is auto-cancelled for non-payment.",
+    "BNPL rule": "udaan `bnplrule` row, edited in karyalay → BNPL Rules. Criteria say which fares it covers; the output gives fee, first payment, buffer and max credit days per agent category.",
+    "agent category": "pehchan `users.category` (e.g. CASH_NON_DI, CASH_DI, CREDIT). A BNPL rule can hold different terms per category; `ALL` is the catch-all key.",
+    "search": "The flight listing step. udaan prices each fare and, when a BNPL rule matches, attaches `bnplterms`.",
+    "review": "The step after the agent picks a fare: udaan re-prices it (`/review`). aarakshan reads the review when it creates the order.",
+    "hold": "A booking reserved with the airline but not yet paid (status ONHOLD). BNPL can confirm a hold with the first payment; part payments wait until it is confirmed.",
+    "net fare": "What the agent owes AirIQ for the fare: total fare − commission + TDS. BNPL's remaining amount is worked out from it.",
+    "isbnplopted": "On the booking: the agent chose BNPL for this booking (even if the payment then failed).",
+    "isbnplapplicable": "Two different things share this name: on the **agent** (pehchan) it is the BNPL-applicable flag; on the **booking** (`bookings.bnpl`) it means BNPL terms were quoted for it.",
+    "collection job": "aarakshan's `bnpl-collection` job (`bnplcron`): reminders, the due-date charge and the next-day auto-cancel. Not registered on staging since 26 Oct 2026.",
+    "ledger": "lenden `ledger_entries`: every money line on the agent's statement. BNPL payments are `BNPL` lines; the auto-cancel charge is `BNPL_CANCEL`.",
+    "service secret": "The `X-Service-Secret` header services use to call each other's `/internal/...` routes. A user token is not enough there.",
+    "paisa": "1/100 of a rupee. lenden stores money in paisa; aarakshan's `bookings.bnpl` keeps rupees as decimals.",
+    "IST": "India Standard Time, UTC+05:30.",
+    "UTC": "Coordinated Universal Time. The collection job buckets due dates by UTC day.",
+    "PNR": "Passenger Name Record: the airline's booking reference."
+  },
+  "sections": [
+    {
+      "id": "tldr",
+      "title": "TL;DR",
+      "blocks": [
+        {
+          "type": "tldr",
+          "items": [
+            "**[[BNPL]] lets a [[cash agent]] book a flight by paying a [[first payment]] now and the [[remaining amount]] by a [[due date]].** It is offered only while the agent's [[limit in force]] is 0, and only on fares a [[BNPL rule]] covers.",
+            "**udaan prices it, aarakshan stores it on the booking, lenden takes the money.** The agent may pay the rest in any number of [[part payment|part payments]]. On the due date a [[collection job]] takes what is left; if it can't, the booking is cancelled the next day and the [[cancellation charge]] taken.",
+            "**BNPL is built but not live.** All BNPL rules were deleted on 21 Nov 2026 (\"not live yet\"), and the collection job has not been registered on staging since 26 Oct 2026, so nothing collects, reminds or auto-cancels today."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "plain",
+      "title": "In plain words",
+      "blocks": [
+        {
+          "type": "p",
+          "text": "AirIQ is a B2B travel platform. Travel [[agent|agents]] book flights for their customers in the agent portal (gaganyan) and pay AirIQ from their AirIQ account in lenden. Trusted agents have a credit line. The rest, [[cash agent|cash agents]], must have the full fare in their account before they can book."
+        },
+        {
+          "type": "p",
+          "text": "That hurts cash agents most when fares are cheap far ahead of travel: their customer wants to lock the price today but will only pay the agency later. **BNPL** lets the cash agent pay a part now (the [[first payment]]) and the rest (the [[remaining amount]]) by a [[due date]], for a [[BNPL fee]]."
+        },
+        {
+          "type": "callout",
+          "kind": "info",
+          "title": "Analogy: a deposit to hold a sofa.",
+          "text": "You pay part of the price to reserve it and the balance before it is delivered. Miss the balance and the shop cancels the order and keeps what the cancellation costs them. BNPL's due date is set so the agent pays **before** the airline's cancellation charge steps up, so that if AirIQ has to cancel, it loses at most the charge that applied when the agent booked."
+        },
+        {
+          "type": "h3",
+          "text": "Why the due date is tied to cancellation charges (inferred)"
+        },
+        {
+          "type": "p",
+          "text": "AirIQ pays the airline the full fare at ticketing. If the agent never pays the rest, AirIQ's only way out is to cancel, and the airline keeps its [[cancellation charge]]. So udaan sets the due date at the earlier of: booking + [[max credit days]], and the edge of the current [[cancellation slab]] minus a [[buffer]]. The booking stores the slab charge, and that is what the job takes on auto-cancel. The code comments call this \"PRD §7.1\"; the PRD itself is not in any repo.",
+          "src": "udaan `cmd/services/rules/bnpl/bnplutils.go:10-61`"
+        },
+        {
+          "type": "h3",
+          "text": "What changed recently"
+        },
+        {
+          "type": "list",
+          "items": [
+            "**31 Jul to 7 Sep 2026: built.** BNPL rules admin in karyalay; terms on bookings; collection job with reminders; email/SMS templates in sandesh; the `due-today` total for the header. Specs in aarakshan and karyalay `docs/superpowers/`.",
+            "**13 Oct 2026: one account per agent (lenden).** BNPL is offered only while the [[limit in force]] is 0; the agent may pay the rest in parts (rules B1 to B11); a [[BNPL-applicable]] agent can never get [[temporary credit]]. lenden `docs/superpowers/plans/2026-10-13-single-balance-limit.md` §5.6.",
+            "**14 to 16 Oct 2026:** the job takes the money before marking the booking paid, and reads the remaining amount under a row lock. aarakshan `d498ee5d`, `9c41fe2b`.",
+            "**23 to 26 Oct 2026: job switched off.** In-process timers were removed and BNPL collection became a scheduled job (`6502addc`); three days later it was unregistered because the scheduler (bolt) does not schedule it (`e222d68d`).",
+            "**21 Nov 2026: all BNPL rules deleted.** udaan migration 000048 (#622). Comment: \"Ashu, 2026-11-21: not live yet; the stored ones are test rules saved by a form that dropped most criteria, RL-722\". A copy is in `bnplrule_bak_48`."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "who",
+      "title": "Who is involved",
+      "blocks": [
+        {
+          "type": "serviceMap",
+          "width": 1000,
+          "height": 640,
+          "start": "aarakshan",
+          "hint": "Click a box for what it does, its files and who knows it. Click a line for the routes.",
+          "caption": "udaan decides whether a fare can be BNPL and on what terms; aarakshan keeps the terms on the booking; lenden moves the money. The scheduler that should run the collection job does not.",
+          "nodes": [
+            {
+              "id": "agent",
+              "label": "Travel agent",
+              "kind": "person",
+              "x": 140,
+              "y": 45,
+              "info": {
+                "about": "A cash agent flagged BNPL-applicable. Sees BNPL fares, picks “pay later”, pays the first payment, then pays the rest from the booking page."
+              }
+            },
+            {
+              "id": "gaganyan",
+              "label": "gaganyan",
+              "sub": "agent portal",
+              "x": 140,
+              "y": 160,
+              "info": {
+                "about": "BNPL filter, fare column and info banner on search; first-payment / pay-later summary at checkout; “pay towards this booking” on the confirmation page; unsettled BNPL bookings on the home page. All shown only when the JWT says `isbnplapplicable`.",
+                "files": [
+                  "gaganyan/src/utils/jwt.ts",
+                  "gaganyan/src/store/stores/bnplPaymentStore.ts",
+                  "gaganyan/src/store/epics/quickPayEpic.ts",
+                  "gaganyan/src/components/molecules/list/FareOptions.tsx",
+                  "gaganyan/src/components/molecules/booking/BnplPaymentOptions.tsx",
+                  "gaganyan/src/components/organisms/airiq/SRP/BnplBookings.tsx"
+                ],
+                "people": "vaibhavarora-airIQ, navyagoyal2001, Vaishnavi Kenge, akashtenguria-ai"
+              }
+            },
+            {
+              "id": "shared",
+              "label": "sharedComponentsUI",
+              "sub": "header",
+              "x": 140,
+              "y": 280,
+              "info": {
+                "about": "Header balance for cash agents: “Due today” and a Low / recharge warning when BNPL due today is more than the balance. Hides the temporary-credit option for BNPL-applicable agents.",
+                "files": [
+                  "sharedComponentsUI/src/hooks/useBnplDueToday.ts",
+                  "sharedComponentsUI/src/components/organisms/NavBar/components/HeaderBalanceInfo.tsx",
+                  "sharedComponentsUI/src/hooks/useEffectivePayableAmount.ts"
+                ],
+                "people": "nehaairiq"
+              }
+            },
+            {
+              "id": "karyalay",
+              "label": "karyalay",
+              "sub": "staff portal",
+              "x": 140,
+              "y": 420,
+              "info": {
+                "about": "BNPL Rules page (list, create, edit, duplicate, enable/disable); “BNPL Applicable” toggle on the agent; Order List columns Due Amount / BNPL status with a “Pay now” button; temporary-credit request hidden for BNPL agents.",
+                "files": [
+                  "karyalay/app/karyalay/bnpl-rules/page.tsx",
+                  "karyalay/components/organisms/BnplRules/BnplRuleDrawer.tsx",
+                  "karyalay/utils/bnpl-rules/payload.ts",
+                  "karyalay/components/organisms/Bookings/DataList.tsx",
+                  "karyalay/store/slices/ordersSlice.ts",
+                  "karyalay/lib/bookings/utils/bnplDueAmount.utils.ts"
+                ],
+                "people": "mridulshukla07, nehaairiq, vaibhavarora-airIQ"
+              }
+            },
+            {
+              "id": "staff",
+              "label": "Ops / finance staff",
+              "kind": "person",
+              "x": 140,
+              "y": 560,
+              "w": 210,
+              "info": {
+                "about": "Write BNPL rules, flag agents as BNPL-applicable, watch BNPL dues on the Order List."
+              }
+            },
+            {
+              "id": "udaan",
+              "label": "udaan",
+              "sub": "rules · pricing",
+              "x": 500,
+              "y": 100,
+              "info": {
+                "about": "Owns BNPL rules (`bnplrule`). At search and review it picks the matching rule for the agent's category, adds the BNPL fee to the fare and attaches `bnplterms`: first payment, remaining, due date, cancellation charge.",
+                "files": [
+                  "udaan/cmd/services/rules/bnpl/bnplutils.go",
+                  "udaan/cmd/services/rules/bnpl/validator.go",
+                  "udaan/cmd/services/ruleengine/evaluation.go",
+                  "udaan/cmd/services/search/engine/processor.go",
+                  "udaan/cmd/services/review/engine/engine.go",
+                  "udaan/cmd/contracts/output/rules.go"
+                ],
+                "people": "nehaairiq, ashugupta-cto / ashu gupta, vedant-tech"
+              }
+            },
+            {
+              "id": "aarakshan",
+              "label": "aarakshan",
+              "sub": "bookings · BNPL job",
+              "kind": "core",
+              "x": 500,
+              "y": 320,
+              "w": 250,
+              "info": {
+                "about": "Home of BNPL state: `bookings.bnpl`. Copies the quoted terms onto a new order only for an agent with no limit in force; records opt-in and first payment; takes each payment off the remaining amount; lists unsettled BNPL; holds the collection job and the notifications.",
+                "files": [
+                  "aarakshan/cmd/contracts/models/bnpl_terms.go",
+                  "aarakshan/cmd/services/order/handler.go",
+                  "aarakshan/cmd/services/order/bnpl_payment.go",
+                  "aarakshan/cmd/services/order/bnpl_due_today.go",
+                  "aarakshan/cmd/services/bnplcron/runner.go",
+                  "aarakshan/cmd/services/bnplnotify/"
+                ],
+                "people": "nehaairiq (main author), ashugupta-cto, vedant-tech"
+              }
+            },
+            {
+              "id": "sandesh",
+              "label": "sandesh",
+              "sub": "email · SMS",
+              "x": 500,
+              "y": 530,
+              "info": {
+                "about": "22 BNPL templates (`bnpl_*_email`, `bnpl_*_sms`) seeded by migration 000003. aarakshan sends an event with the template base name.",
+                "files": [
+                  "sandesh/cmd/db/sql/migrations/000003_seed_bnpl_notification_templates.up.sql"
+                ],
+                "people": "nehaairiq"
+              }
+            },
+            {
+              "id": "lenden",
+              "label": "lenden",
+              "sub": "account · ledger",
+              "x": 850,
+              "y": 200,
+              "info": {
+                "about": "Takes the first payment and part payments from the agent's account (never a gateway), refuses BNPL while a limit is in force, refuses temporary credit to BNPL agents, and runs the job's charges. Writes `BNPL` / `BNPL_CANCEL` ledger lines with the remainder after each.",
+                "files": [
+                  "lenden/cmd/services/payment/service.go",
+                  "lenden/cmd/services/credit/extra_bnpl.go",
+                  "lenden/cmd/services/credit/limit_in_force.go",
+                  "lenden/cmd/services/orderclient/order_client.go",
+                  "lenden/cmd/base/errors/catalog.go"
+                ],
+                "people": "nehaairiq, amishanegicodes, ashugupta-cto"
+              }
+            },
+            {
+              "id": "pehchan",
+              "label": "pehchan",
+              "sub": "users · JWT",
+              "x": 850,
+              "y": 420,
+              "info": {
+                "about": "Stores the agent's BNPL-applicable flag in `users.metadata.isbnplapplicable` (default false), puts it in the JWT, and returns it on the internal names route for lenden.",
+                "files": [
+                  "pehchan/cmd/db/types/user_metadata.go",
+                  "pehchan/cmd/services/auth/handler.go",
+                  "pehchan/cmd/services/users/handler.go",
+                  "pehchan/cmd/services/users/transformer.go"
+                ],
+                "people": "ashugupta-cto, amishanegicodes"
+              }
+            },
+            {
+              "id": "bolt",
+              "label": "bolt / EventBridge",
+              "sub": "scheduler (job off)",
+              "x": 850,
+              "y": 560,
+              "w": 230,
+              "info": {
+                "about": "Schedules aarakshan's jobs. “BNPL collection and the top-up sweep exist in code but are off.” The `bnpl-collection` job is not even registered in aarakshan on staging.",
+                "files": [
+                  "bolt/infra/STACK_GUIDE.md",
+                  "aarakshan/cmd/app/app.go"
+                ],
+                "people": "ashugupta-cto, nehaairiq"
+              }
+            }
+          ],
+          "edges": [
+            {
+              "from": "agent",
+              "to": "gaganyan",
+              "label": "search · pay"
+            },
+            {
+              "from": "staff",
+              "to": "karyalay",
+              "label": "rules · flag"
+            },
+            {
+              "from": "gaganyan",
+              "to": "udaan",
+              "label": "search · review",
+              "routes": [
+                "udaan search listing (fares carry `bnplterms`)",
+                "`/review`"
+              ],
+              "dy": -10
+            },
+            {
+              "from": "gaganyan",
+              "to": "lenden",
+              "label": "pay",
+              "routes": [
+                "POST /payment `{isbnplopted: true}` (first payment)",
+                "POST /payment `{isbnplremaining: true, modes:[{mode:'ACCOUNT', amount}]}` (part payment)"
+              ],
+              "dy": -12
+            },
+            {
+              "from": "gaganyan",
+              "to": "aarakshan",
+              "label": "BNPL list",
+              "routes": [
+                "POST /orders `{booking_type:'bnpl', bnpl_settled:false}`"
+              ]
+            },
+            {
+              "from": "shared",
+              "to": "aarakshan",
+              "label": "due today",
+              "routes": [
+                "GET /orders/bnpl/due-today → `{due_today, count}`"
+              ]
+            },
+            {
+              "from": "karyalay",
+              "to": "udaan",
+              "label": "BNPL rules",
+              "routes": [
+                "POST /rules/bnpl",
+                "PUT /rules/bnpl/{ruleId}",
+                "POST /rules/bnpl/list"
+              ],
+              "dx": -40,
+              "dy": 40
+            },
+            {
+              "from": "karyalay",
+              "to": "aarakshan",
+              "label": "order list",
+              "routes": [
+                "POST /orders (Due Amount, BNPL status columns)"
+              ]
+            },
+            {
+              "from": "karyalay",
+              "to": "lenden",
+              "label": "Pay now",
+              "routes": [
+                "POST /payment `{isbnplremaining: true}` (refused unless the token is the agent's; see Gotchas)"
+              ],
+              "dx": 60,
+              "dy": 30
+            },
+            {
+              "from": "karyalay",
+              "to": "pehchan",
+              "label": "BNPL flag",
+              "routes": [
+                "POST /pehchan/update `metadata.isbnplapplicable`"
+              ],
+              "dy": 14
+            },
+            {
+              "from": "lenden",
+              "to": "aarakshan",
+              "label": "order · settle",
+              "routes": [
+                "POST /internal/create (new order from the itinerary)",
+                "POST /internal/orders/charge-info (first payment, remaining)",
+                "POST /internal/book, /internal/book/hold `{isbnplopted}`",
+                "POST /internal/orders/bnpl/settle-remaining `{bookingid, amount, paymentid}`"
+              ],
+              "dx": 30,
+              "dy": -10
+            },
+            {
+              "from": "aarakshan",
+              "to": "lenden",
+              "label": "limit · charge",
+              "routes": [
+                "POST /internal/credit/limit-in-force",
+                "POST /internal/charge (job: `BNPL` key order:due; `BNPL_CANCEL` key order:cancel, over limit)",
+                "POST /internal/charge/lookup"
+              ],
+              "dx": -20,
+              "dy": 26
+            },
+            {
+              "from": "aarakshan",
+              "to": "udaan",
+              "label": "review",
+              "routes": [
+                "aarakshan reads the itinerary's review when it creates the order; `bnplterms` comes from there"
+              ]
+            },
+            {
+              "from": "aarakshan",
+              "to": "sandesh",
+              "label": "notify",
+              "routes": [
+                "POST /internal/notify `{templateName:'bnpl_…', email, mobile, variables}`"
+              ]
+            },
+            {
+              "from": "lenden",
+              "to": "pehchan",
+              "label": "flag",
+              "routes": [
+                "POST /pehchan/internal/users/names (returns `isbnplapplicable`)"
+              ]
+            },
+            {
+              "from": "bolt",
+              "to": "aarakshan",
+              "label": "job (off)",
+              "routes": [
+                "`bnpl-collection` job: removed from the cron runner in `e222d68d`"
+              ],
+              "dy": 10
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "book",
+      "title": "How it works: booking with BNPL",
+      "blocks": [
+        {
+          "type": "flow",
+          "title": "Pick a scenario, then press Play or step with ◀ ▶.",
+          "caption": "The agent pays only the first payment, from their account. lenden then tells aarakshan to ticket, with `isbnplopted`.",
+          "lanes": [
+            {
+              "id": "ag",
+              "label": "Agent · gaganyan"
+            },
+            {
+              "id": "ud",
+              "label": "udaan"
+            },
+            {
+              "id": "ar",
+              "label": "aarakshan"
+            },
+            {
+              "id": "le",
+              "label": "lenden"
+            }
+          ],
+          "scenarios": [
+            {
+              "name": "Books with BNPL",
+              "ok": true,
+              "state": {
+                "before": {
+                  "Balance": "₹8,000",
+                  "Limit in force": "₹0",
+                  "Net fare": "₹20,000",
+                  "First payment": "₹5,000"
+                },
+                "after": {
+                  "Balance": "₹3,000",
+                  "Remaining": "₹15,000",
+                  "Booking": "SUCCESS, isbnplopted"
+                }
+              },
+              "outcome": "Ticketed. ₹5,000 paid; ₹15,000 owed by the due date. Confirmation email/SMS sent.",
+              "steps": [
+                {
+                  "from": "ag",
+                  "to": "ud",
+                  "label": "Search, then review",
+                  "note": "udaan finds the highest-priority enabled BNPL rule matching the fare and the agent's category, adds the fee to the fare and attaches `bnplterms`. gaganyan shows BNPL only if the JWT has `isbnplapplicable`.",
+                  "code": "udaan `ruleengine/evaluation.go:313` (`EvaluateBnpl`); `search/engine/processor.go:427-455`"
+                },
+                {
+                  "from": "ag",
+                  "to": "le",
+                  "label": "POST /payment {isbnplopted}",
+                  "note": "Mode ACCOUNT, refid = the itinerary id.",
+                  "code": "gaganyan `store/epics/quickPayEpic.ts:64-71`"
+                },
+                {
+                  "from": "le",
+                  "to": "ar",
+                  "label": "POST /internal/create",
+                  "note": "aarakshan creates the order from the review. It copies `bnplterms` onto `bookings.bnpl` only if lenden says the agent's limit in force is 0. Opted stays false for now.",
+                  "code": "aarakshan `order/handler.go:1172-1184`, `:2238` (`bnplOfferable`)"
+                },
+                {
+                  "from": "ar",
+                  "to": "le",
+                  "label": "first payment ₹5,000",
+                  "reply": true,
+                  "note": "Returns the order id, amount and `firstpayment`."
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "First payment > 0?  Yes",
+                  "result": "pass",
+                  "code": "lenden `payment/service.go:1096-1101`"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "One ACCOUNT mode?  Yes",
+                  "result": "pass",
+                  "note": "BNPL is never paid through a gateway.",
+                  "code": "`service.go:1102-1106`"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Limit in force 0?  Yes",
+                  "result": "pass",
+                  "note": "Checked again in case a limit or temporary credit was granted since the order.",
+                  "code": "`service.go:1581` (`refuseBnplWithLimit`)"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Debit ₹5,000, ledger line BNPL",
+                  "result": "pass",
+                  "note": "Transaction type PAY with metadata `isbnplopted`; ledger entry type BNPL with `bnpl_remaining` = ₹15,000 (in paisa).",
+                  "code": "`service.go:1318-1321`, `:2483-2486`"
+                },
+                {
+                  "from": "le",
+                  "to": "ar",
+                  "label": "POST /internal/book {SUCCESS, isbnplopted}",
+                  "note": "aarakshan tickets, sets `isbnplopted` and `firstpaymentdate`, and sends `bnpl_booking_confirmed`.",
+                  "code": "aarakshan `order/handler.go:2495` (`recordBnplOpted`)"
+                }
+              ]
+            },
+            {
+              "name": "Agent has temporary credit",
+              "ok": false,
+              "state": {
+                "before": {
+                  "Limit": "₹0",
+                  "Temporary credit": "₹20,000",
+                  "Limit in force": "₹20,000"
+                },
+                "after": {
+                  "Order": "not created"
+                }
+              },
+              "outcome": "Refused before the order exists: 400 “BNPL not available on this order”. Had the order already existed, lenden would refuse with 4345.",
+              "steps": [
+                {
+                  "from": "ag",
+                  "to": "le",
+                  "label": "POST /payment {isbnplopted}"
+                },
+                {
+                  "from": "le",
+                  "to": "ar",
+                  "label": "POST /internal/create"
+                },
+                {
+                  "from": "ar",
+                  "to": "le",
+                  "label": "POST /internal/credit/limit-in-force",
+                  "note": "limit + temporary credit = ₹20,000."
+                },
+                {
+                  "from": "ar",
+                  "to": "ar",
+                  "label": "BNPL offerable?  No",
+                  "result": "fail",
+                  "note": "Only while limit in force ≤ 0. If lenden can't answer, BNPL is left off too.",
+                  "code": "aarakshan `order/handler.go:2238-2255`"
+                },
+                {
+                  "from": "ar",
+                  "to": "le",
+                  "label": "400 BNPL not available on this order",
+                  "reply": true,
+                  "result": "fail",
+                  "code": "`handler.go:1174-1176`"
+                }
+              ]
+            },
+            {
+              "name": "First payment more than the balance",
+              "ok": false,
+              "state": {
+                "before": {
+                  "Balance": "₹3,000",
+                  "First payment": "₹5,000"
+                },
+                "after": {
+                  "Balance": "₹3,000"
+                }
+              },
+              "outcome": "Refused: 20021 “The balance or credit limit does not cover this booking”. Nothing is debited.",
+              "steps": [
+                {
+                  "from": "ag",
+                  "to": "le",
+                  "label": "POST /payment {isbnplopted}"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Checks pass; amount = ₹5,000",
+                  "result": "pass"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Fits in available?  No",
+                  "result": "fail",
+                  "note": "A cash agent's available is their balance.",
+                  "code": "lenden `payment/service.go` Phase 1; aag `apierror/shared.go:117` (BalanceShort)"
+                },
+                {
+                  "from": "le",
+                  "to": "ag",
+                  "label": "409 · 20021",
+                  "reply": true,
+                  "result": "fail"
+                }
+              ]
+            },
+            {
+              "name": "Pays BNPL by UPI / card",
+              "ok": false,
+              "state": {
+                "before": {
+                  "Mode": "a gateway"
+                },
+                "after": {
+                  "Order": "created, not paid"
+                }
+              },
+              "outcome": "Refused: 4000 “BNPL first payment must be paid from the account”.",
+              "steps": [
+                {
+                  "from": "ag",
+                  "to": "le",
+                  "label": "POST /payment {isbnplopted, mode: UPI}"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "One ACCOUNT mode?  No",
+                  "result": "fail",
+                  "code": "lenden `payment/service.go:1102-1106`; also `:1190-1194`"
+                },
+                {
+                  "from": "le",
+                  "to": "ag",
+                  "label": "400 · 4000",
+                  "reply": true,
+                  "result": "fail"
+                }
+              ]
+            },
+            {
+              "name": "Offered BNPL but pays in full",
+              "ok": true,
+              "state": {
+                "before": {
+                  "Booking bnpl": "quoted, remaining ₹15,000"
+                },
+                "after": {
+                  "Booking bnpl": "remaining 0, opted false"
+                }
+              },
+              "outcome": "Booked as a normal booking. The quoted remainder and due date are cleared so the job never collects it.",
+              "steps": [
+                {
+                  "from": "ag",
+                  "to": "le",
+                  "label": "POST /payment (no isbnplopted)",
+                  "note": "Charged the order amount."
+                },
+                {
+                  "from": "le",
+                  "to": "ar",
+                  "label": "POST /internal/book {SUCCESS, isbnplopted:false}"
+                },
+                {
+                  "from": "ar",
+                  "to": "ar",
+                  "label": "clearBnplIfNotOpted",
+                  "result": "pass",
+                  "note": "Keeps `isbnplapplicable` (it was offered); sets opted false, remaining 0, due date empty. Skipped if a first payment was already collected. A failure here is only logged.",
+                  "code": "aarakshan `order/handler.go:2544`"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "olist",
+          "items": [
+            "BNPL is offered only to an agent whose [[limit in force]] is 0: aarakshan checks when it creates the order, lenden again when it takes the first payment (error 4345). `aarakshan order/handler.go:2238`, `lenden payment/service.go:1581`.",
+            "udaan attaches terms only when an enabled [[BNPL rule]] matches. A rule switched off between search and review drops the terms at review. `udaan review/engine/engine.go:513-515`.",
+            "The [[first payment]] must be greater than 0 and paid from the account in one ACCOUNT mode; gateways are refused. `lenden payment/service.go:1096-1106, 1190-1194`.",
+            "A failed first payment still records `isbnplopted` (the agent's intent) but not `firstpaymentdate`, and sends no confirmation. `aarakshan order/handler.go:2295-2296, 2472`.",
+            "On a held booking, a successful first payment confirms the hold through `/internal/book/hold`. `lenden payment/service.go:994, 1600-1605`.",
+            "Paying in full on an order that was offered BNPL clears the quoted remainder. `aarakshan order/handler.go:2544`."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "terms",
+      "title": "How it works: fee, first payment and due date",
+      "blocks": [
+        {
+          "type": "formula",
+          "lines": [
+            "rule          = highest priority, then newest id, among enabled rules that match:",
+            "                agent's exact category  →  \"ALL\"  →  empty key",
+            "bnplfee       = rule fee (FIXED ₹, or % of the fare without service fee / GPC)",
+            "totalfare    += bnplfee                       (at search, for every fare the rule covers)",
+            "firstpayment  = rule first payment (FIXED ₹ or % of the fare)",
+            "remaining     = max(0, netfare − firstpayment)  (from the adult fare, after commission)",
+            "due           = min( booking + maxcreditdays ,  slab boundary − buffer hours )",
+            "                must be after the booking time, or there is no due date",
+            "cancellation  = the charge of that same slab"
+          ],
+          "src": "udaan `ruleengine/evaluation.go:313-352, 956-1016`; `rules/bnpl/bnplutils.go:24-119`; `engine.go:308`"
+        },
+        {
+          "type": "p",
+          "text": "The **applicable slab** is the least restrictive [[cancellation slab]] (furthest from departure) that has not fully passed when the agent books. If the agent books **before** that slab opens, the boundary is the slab's far edge (pay before the first charge step-up). If they book **inside** it, the boundary is its near edge (pay before the next step-up). No slab means only [[max credit days]] counts."
+        },
+        {
+          "type": "widget",
+          "name": "bnplDueDate"
+        },
+        {
+          "type": "olist",
+          "items": [
+            "A rule's output is keyed by [[agent category]]; karyalay writes only `ALL`. udaan looks up the exact category, then `ALL`, then the empty key. `udaan contracts/output/rules.go:870-884`.",
+            "The rule API has no priority field, so every rule has priority 0 and the **newest rule wins** when several match. `udaan engine.go:308-315`; `bnplrule.priority DEFAULT 0`.",
+            "Allowed criteria: airlines, agent category, providers, provider account, booking classes, flight numbers, routes, route types, user ids, travel period, booking period, journey completion. Fare reference name and account code are refused. `udaan rules/bnpl/validator.go:12-29`.",
+            "A rule must have a name and at least one of fee, first payment, buffer or max credit days per category; values ≥ 0; a fee needs a type. `validator.go:51-90`.",
+            "Fee and first payment are worked out once per journey for PER_JOURNEY rules, like commission. `evaluation.go:953-973`.",
+            "Times are UTC inside udaan; the booking stores the due date as an RFC3339 UTC string."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rest",
+      "title": "How it works: paying the rest",
+      "blocks": [
+        {
+          "type": "flow",
+          "title": "The agent pays towards the booking from the confirmation page.",
+          "caption": "lenden locks, re-reads the remainder from aarakshan and has aarakshan take the payment off it **before** the debit commits. If aarakshan fails, the debit is rolled back.",
+          "lanes": [
+            {
+              "id": "ag",
+              "label": "Agent · gaganyan"
+            },
+            {
+              "id": "le",
+              "label": "lenden"
+            },
+            {
+              "id": "ar",
+              "label": "aarakshan"
+            }
+          ],
+          "scenarios": [
+            {
+              "name": "Pays ₹2,000 of ₹15,000",
+              "ok": true,
+              "state": {
+                "before": {
+                  "Balance": "₹3,000",
+                  "Remaining": "₹15,000"
+                },
+                "after": {
+                  "Balance": "₹1,000",
+                  "Remaining": "₹13,000"
+                }
+              },
+              "outcome": "Paid. A BNPL ledger line shows ₹13,000 still owed.",
+              "steps": [
+                {
+                  "from": "ag",
+                  "to": "le",
+                  "label": "POST /payment {isbnplremaining, ACCOUNT ₹2,000}",
+                  "note": "Amount 0 or missing means “all that remains”.",
+                  "code": "gaganyan `quickPayEpic.ts:140-160`"
+                },
+                {
+                  "from": "le",
+                  "to": "ar",
+                  "label": "POST /internal/orders/charge-info",
+                  "note": "Owner, status and remaining."
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Caller owns the booking?  Yes",
+                  "result": "pass",
+                  "code": "lenden `service.go:1084-1090`, `:1120-1129`"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Not on hold, remaining > 0, ACCOUNT, ≤ remaining",
+                  "result": "pass",
+                  "code": "`service.go:1130-1155`"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "In the money transaction: lock, re-read remaining",
+                  "result": "pass",
+                  "note": "So two part payments cannot spend the same remainder.",
+                  "code": "`service.go:1535` (`confirmBnplPartPayment`)"
+                },
+                {
+                  "from": "le",
+                  "to": "ar",
+                  "label": "POST /internal/orders/bnpl/settle-remaining {amount 2000, paymentid}",
+                  "note": "aarakshan locks the booking row and subtracts. A payment id seen before is ignored (idempotent).",
+                  "code": "aarakshan `order/handler.go:2153`; `bnpl_payment.go:19`"
+                },
+                {
+                  "from": "ar",
+                  "to": "le",
+                  "label": "remaining ₹13,000",
+                  "reply": true
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Commit debit; ledger BNPL, bnpl_remaining ₹13,000",
+                  "result": "pass"
+                }
+              ]
+            },
+            {
+              "name": "Pays more than remains",
+              "ok": false,
+              "state": {
+                "before": {
+                  "Remaining": "₹13,000",
+                  "Pays": "₹14,000"
+                },
+                "after": {
+                  "Remaining": "₹13,000"
+                }
+              },
+              "outcome": "Refused: 400 · 4346 “Payment is more than what remains on this BNPL booking”.",
+              "steps": [
+                {
+                  "from": "ag",
+                  "to": "le",
+                  "label": "POST /payment {isbnplremaining, ₹14,000}"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "≤ remaining?  No",
+                  "result": "fail",
+                  "code": "lenden `service.go:1148-1154`; `catalog.go:321`"
+                },
+                {
+                  "from": "le",
+                  "to": "ag",
+                  "label": "400 · 4346",
+                  "reply": true,
+                  "result": "fail"
+                }
+              ]
+            },
+            {
+              "name": "Booking still on hold",
+              "ok": false,
+              "state": {
+                "before": {
+                  "Booking": "ONHOLD"
+                },
+                "after": {
+                  "Booking": "ONHOLD"
+                }
+              },
+              "outcome": "Refused: 4000 “requires the hold booking to be confirmed first (pay first payment with isbnplopted)”.",
+              "steps": [
+                {
+                  "from": "ag",
+                  "to": "le",
+                  "label": "POST /payment {isbnplremaining}"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "On hold?  Yes",
+                  "result": "fail",
+                  "code": "lenden `service.go:1130-1134`; aarakshan also refuses at `handler.go:2177-2179`"
+                },
+                {
+                  "from": "le",
+                  "to": "ag",
+                  "label": "400 · 4000",
+                  "reply": true,
+                  "result": "fail"
+                }
+              ]
+            },
+            {
+              "name": "Staff press “Pay now” in karyalay",
+              "ok": false,
+              "state": {
+                "before": {
+                  "Caller": "staff token"
+                },
+                "after": {
+                  "Remaining": "unchanged"
+                }
+              },
+              "outcome": "Refused: 403 “booking does not belong to authenticated user”. lenden pays an existing booking only for its owner.",
+              "steps": [
+                {
+                  "from": "ag",
+                  "to": "le",
+                  "label": "karyalay: POST /payment {isbnplremaining, WALLET}",
+                  "note": "Sent with the staff member's own token.",
+                  "code": "karyalay `store/slices/ordersSlice.ts:459-489`"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Caller owns the booking?  No",
+                  "result": "fail",
+                  "code": "lenden `service.go:1084-1090` (commit `a012281`)"
+                },
+                {
+                  "from": "le",
+                  "to": "ag",
+                  "label": "403 · 9002",
+                  "reply": true,
+                  "result": "fail"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "olist",
+          "items": [
+            "Any number of [[part payment|part payments]], any size up to what remains (B6, B7). `aarakshan bnpl_payment.go:19-51`.",
+            "Paid from the account only; part payments are not capped by the one-booking-payment unique key. `lenden schema.sql` (`payment_transactions_one_successful_booking_pay`).",
+            "Allowed on a SUCCESS or CANCELLED booking, never on ONHOLD / HOLDPENDING. `aarakshan order/handler.go:2177-2183`.",
+            "When nothing remains: `remainingamount` 0, `paymentduedate` cleared, `finalpaymentdate` stamped. `bnpl_payment.go:41-46`.",
+            "`/internal/orders/bnpl/settle-remaining` takes the [[service secret]] only; lenden and the job are its only callers. `aarakshan order/registry.go:279-287`."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "job",
+      "title": "How it works: the due date and the collection job",
+      "blocks": [
+        {
+          "type": "callout",
+          "kind": "docs",
+          "title": "Switched off on staging.",
+          "text": "Everything in this section is the code as written in `aarakshan/cmd/services/bnplcron/`. Since `e222d68d` (26 Oct 2026) nothing constructs the runner and the `bnpl-collection` job is not registered, so on staging **no reminder, due-date charge or auto-cancel happens**. bolt's guide: “BNPL collection and the top-up sweep exist in code but are off.”"
+        },
+        {
+          "type": "flow",
+          "title": "What one run would do, by the booking's due day (UTC).",
+          "lanes": [
+            {
+              "id": "jb",
+              "label": "Job · aarakshan"
+            },
+            {
+              "id": "le",
+              "label": "lenden"
+            },
+            {
+              "id": "sd",
+              "label": "sandesh"
+            }
+          ],
+          "scenarios": [
+            {
+              "name": "Due today, balance covers it",
+              "ok": true,
+              "state": {
+                "before": {
+                  "Remaining": "₹13,000",
+                  "Balance": "₹20,000"
+                },
+                "after": {
+                  "Remaining": "₹0",
+                  "Balance": "₹7,000"
+                }
+              },
+              "outcome": "Collected and marked fully paid. A second run takes nothing.",
+              "steps": [
+                {
+                  "from": "jb",
+                  "to": "jb",
+                  "label": "List unsettled BNPL",
+                  "note": "SUCCESS bookings with remaining > 0, a due date and no final date.",
+                  "code": "aarakshan `queries/bookings.sql:145-153`"
+                },
+                {
+                  "from": "jb",
+                  "to": "jb",
+                  "label": "Due day == today (UTC)",
+                  "result": "pass",
+                  "code": "`bnplcron/runner.go:137, 161`"
+                },
+                {
+                  "from": "jb",
+                  "to": "jb",
+                  "label": "Lock booking, read remaining",
+                  "code": "`order/handler.go:2104` (`CollectBnplDue`)"
+                },
+                {
+                  "from": "jb",
+                  "to": "le",
+                  "label": "POST /internal/charge BNPL ₹13,000, key order:due",
+                  "note": "May not go over the limit.",
+                  "code": "`runner.go:208-221`"
+                },
+                {
+                  "from": "le",
+                  "to": "jb",
+                  "label": "SUCCESS",
+                  "reply": true,
+                  "result": "pass"
+                },
+                {
+                  "from": "jb",
+                  "to": "jb",
+                  "label": "remaining 0, finalpaymentdate",
+                  "result": "pass",
+                  "note": "`bnpl_final_paid` is **not** sent: nothing calls it."
+                }
+              ]
+            },
+            {
+              "name": "Due today, balance short",
+              "ok": false,
+              "state": {
+                "before": {
+                  "Remaining": "₹13,000",
+                  "Balance": "₹4,000"
+                },
+                "after": {
+                  "Remaining": "₹13,000",
+                  "Balance": "₹4,000"
+                }
+              },
+              "outcome": "Not collected. The booking stays owing; the agent is told.",
+              "steps": [
+                {
+                  "from": "jb",
+                  "to": "le",
+                  "label": "POST /internal/charge BNPL ₹13,000"
+                },
+                {
+                  "from": "le",
+                  "to": "jb",
+                  "label": "20021 balance short",
+                  "reply": true,
+                  "result": "fail"
+                },
+                {
+                  "from": "jb",
+                  "to": "sd",
+                  "label": "bnpl_final_failed",
+                  "note": "Email + SMS.",
+                  "code": "`runner.go:216-218`"
+                }
+              ]
+            },
+            {
+              "name": "Day after: auto-cancel",
+              "ok": false,
+              "state": {
+                "before": {
+                  "Remaining": "₹13,000",
+                  "Balance": "₹4,000",
+                  "Cancellation charge": "₹3,000"
+                },
+                "after": {
+                  "Booking": "CANCELLED",
+                  "Remaining": "₹0 (closed)",
+                  "Balance": "₹1,000 before the cancellation refund"
+                }
+              },
+              "outcome": "Booking cancelled; quoted cancellation charge taken, over the limit if needed; the remainder closed. The refund from the cancellation itself is worked out by the cancellation code (see Open questions).",
+              "steps": [
+                {
+                  "from": "jb",
+                  "to": "jb",
+                  "label": "Due day < today",
+                  "code": "`runner.go:171-185`"
+                },
+                {
+                  "from": "jb",
+                  "to": "sd",
+                  "label": "bnpl_overdue (first overdue day only)"
+                },
+                {
+                  "from": "jb",
+                  "to": "le",
+                  "label": "POST /internal/charge/lookup order:due",
+                  "note": "If yesterday's charge actually landed, just settle with that amount and stop.",
+                  "code": "`runner.go:226-232`"
+                },
+                {
+                  "from": "jb",
+                  "to": "jb",
+                  "label": "Raise + commit cancellation",
+                  "note": "Reason “BNPL overdue auto-cancellation”. If the airline cancel fails, ops get a request, and the job carries on.",
+                  "code": "`runner.go:233-248`"
+                },
+                {
+                  "from": "jb",
+                  "to": "le",
+                  "label": "POST /internal/charge BNPL_CANCEL ₹3,000, over limit",
+                  "code": "`runner.go:250-257`"
+                },
+                {
+                  "from": "jb",
+                  "to": "jb",
+                  "label": "settle-remaining amount 0",
+                  "note": "Amount 0 = all that remains; the booking gets `finalpaymentdate`.",
+                  "code": "`runner.go:259`"
+                }
+              ]
+            },
+            {
+              "name": "3 days and 1 day before",
+              "ok": true,
+              "state": {
+                "before": {
+                  "Due": "in 3 days / tomorrow"
+                },
+                "after": {}
+              },
+              "outcome": "Reminders only. Nothing is charged.",
+              "steps": [
+                {
+                  "from": "jb",
+                  "to": "sd",
+                  "label": "bnpl_reminder_t3 (SMS)",
+                  "code": "`runner.go:155-157`"
+                },
+                {
+                  "from": "jb",
+                  "to": "sd",
+                  "label": "bnpl_reminder_t1 (email + SMS)",
+                  "code": "`runner.go:158-160`"
+                }
+              ]
+            },
+            {
+              "name": "On staging today",
+              "ok": false,
+              "state": {
+                "before": {
+                  "Due": "yesterday",
+                  "Remaining": "₹13,000"
+                },
+                "after": {
+                  "Remaining": "₹13,000",
+                  "Booking": "SUCCESS"
+                }
+              },
+              "outcome": "Nothing runs. The booking stays SUCCESS with ₹13,000 owed until the agent pays it themselves.",
+              "steps": [
+                {
+                  "from": "jb",
+                  "to": "jb",
+                  "label": "bnpl-collection registered?  No",
+                  "result": "fail",
+                  "code": "aarakshan `e222d68d` (26 Oct 2026)"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "stateMachine",
+          "title": "A booking's BNPL block, `bookings.bnpl`. Click a state or an arrow.",
+          "start": "NONE",
+          "states": [
+            {
+              "id": "NONE",
+              "label": "No BNPL",
+              "desc": "`bnpl` is `{}`. No rule matched, or the agent had a limit in force when the order was created."
+            },
+            {
+              "id": "QUOTED",
+              "label": "Quoted",
+              "desc": "`isbnplapplicable` true, amounts and due date copied from the review, `isbnplopted` false."
+            },
+            {
+              "id": "INTENT",
+              "label": "Opted, payment failed",
+              "desc": "`isbnplopted` true but no `firstpaymentdate`. Shows as BNPL in the order list filter; not collected (status is not SUCCESS)."
+            },
+            {
+              "id": "OPEN",
+              "label": "Open (owing)",
+              "desc": "`isbnplopted` true, `firstpaymentdate` set, `remainingamount` > 0. Shown as DUE in karyalay and in gaganyan's unsettled list."
+            },
+            {
+              "id": "SETTLED",
+              "label": "Fully settled",
+              "desc": "`remainingamount` 0, `paymentduedate` empty, `finalpaymentdate` set. `paymentids` lists every payment applied."
+            },
+            {
+              "id": "CANCELLED",
+              "label": "Auto-cancelled",
+              "desc": "Booking CANCELLED by the job; cancellation charge taken (`BNPL_CANCEL`); remainder closed with `finalpaymentdate`."
+            },
+            {
+              "id": "FULLPAY",
+              "label": "Paid in full instead",
+              "desc": "`isbnplapplicable` true, `isbnplopted` false, remaining 0. A normal booking."
+            }
+          ],
+          "transitions": [
+            {
+              "from": "NONE",
+              "to": "QUOTED",
+              "action": "Order created",
+              "actor": "aarakshan",
+              "desc": "Review had `bnplterms` and limit in force is 0. `handler.go:1177-1184`"
+            },
+            {
+              "from": "QUOTED",
+              "to": "OPEN",
+              "action": "First payment succeeds",
+              "actor": "agent → lenden",
+              "desc": "`recordBnplOpted` stamps `firstpaymentdate`; confirmation sent."
+            },
+            {
+              "from": "QUOTED",
+              "to": "INTENT",
+              "action": "First payment fails",
+              "actor": "agent → lenden",
+              "desc": "`markBnplOptedIntent`"
+            },
+            {
+              "from": "INTENT",
+              "to": "OPEN",
+              "action": "Retry succeeds with BNPL",
+              "actor": "agent",
+              "desc": "`recordBnplOpted`"
+            },
+            {
+              "from": "QUOTED",
+              "to": "FULLPAY",
+              "action": "Pays in full",
+              "actor": "agent",
+              "desc": "`clearBnplIfNotOpted`"
+            },
+            {
+              "from": "INTENT",
+              "to": "FULLPAY",
+              "action": "Retry pays in full",
+              "actor": "agent",
+              "desc": "`clearBnplIfNotOpted` clears intent-only opt-in."
+            },
+            {
+              "from": "OPEN",
+              "to": "OPEN",
+              "action": "Part payment",
+              "actor": "agent → lenden",
+              "desc": "Remaining goes down; payment id recorded."
+            },
+            {
+              "from": "OPEN",
+              "to": "SETTLED",
+              "action": "Last part paid, or job collects",
+              "actor": "agent / job",
+              "desc": "`applyBnplPayment` when remaining reaches 0."
+            },
+            {
+              "from": "OPEN",
+              "to": "CANCELLED",
+              "action": "Day after due, still unpaid",
+              "actor": "job (off on staging)",
+              "desc": "`handleOverdue`"
+            }
+          ]
+        },
+        {
+          "type": "olist",
+          "items": [
+            "The job buckets due dates by **UTC** calendar day; the header's “due today” uses the **IST** day. `aarakshan bnplcron/runner.go:137, 306-322`; `order/bnpl_due_today.go:21-30`.",
+            "Due-date charge: key `<order>:due`, type `BNPL`, may not go over the limit. A rerun takes nothing (B11). `runner.go:39, 208-221`.",
+            "Overdue: cancel, then the **quoted** `cancellationcharges` with key `<order>:cancel`, type `BNPL_CANCEL`, allowed beyond the limit; then the remainder is closed. `runner.go:223-261`; `lenden payment/service.go:677-708`.",
+            "The overdue SMS/email goes only on the first overdue day; the cancel runs on every run until it succeeds. `runner.go:171-185`.",
+            "Unparseable due dates are skipped and logged. `runner.go:145-153`."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "notify",
+      "title": "How it works: emails and SMS",
+      "blocks": [
+        {
+          "type": "table",
+          "columns": [
+            "Event (template)",
+            "Channels",
+            "Sent when",
+            "Sent today?"
+          ],
+          "rows": [
+            [
+              "`bnpl_booking_confirmed`",
+              "Email, SMS",
+              "First payment succeeds (`recordBnplOpted`)",
+              "Yes"
+            ],
+            [
+              "`bnpl_reminder_t3`",
+              "SMS",
+              "Job: due in 3 days",
+              "No: job off"
+            ],
+            [
+              "`bnpl_reminder_t1`",
+              "Email, SMS",
+              "Job: due tomorrow",
+              "No: job off"
+            ],
+            [
+              "`bnpl_due_today`",
+              "Email, SMS",
+              "Nothing calls `NotifyDueToday`",
+              "Never"
+            ],
+            [
+              "`bnpl_final_paid`",
+              "Email, SMS",
+              "Nothing calls `NotifyFinalPaid`",
+              "Never"
+            ],
+            [
+              "`bnpl_final_failed`",
+              "Email, SMS",
+              "Job: due-date charge failed",
+              "No: job off"
+            ],
+            [
+              "`bnpl_overdue`",
+              "Email, SMS",
+              "Job: first overdue day",
+              "No: job off"
+            ],
+            [
+              "`bnpl_interim_charged`",
+              "Email, SMS",
+              "SSR (seat, meal) charged on an opted booking",
+              "Yes"
+            ],
+            [
+              "`bnpl_amendment_fare`",
+              "Email, SMS",
+              "Template seeded; nothing sends `EventAmendmentFare`",
+              "Never"
+            ],
+            [
+              "`bnpl_cancel_deduct` / `bnpl_cancel_refund`",
+              "Email, SMS",
+              "Cancellation of an opted booking: charges − first payment, or the reverse",
+              "Yes"
+            ],
+            [
+              "`bnpl_wallet_topup`",
+              "SMS",
+              "An amendment charge on an opted booking",
+              "Yes"
+            ]
+          ],
+          "src": "aarakshan `bnplnotify/vars.go:13-26`, `hooks.go`, `bnplcron/runner.go`; sandesh `migrations/000003_seed_bnpl_notification_templates.up.sql`"
+        },
+        {
+          "type": "p",
+          "text": "Sending never fails the booking or payment: errors are logged. WhatsApp and app push were deferred (no provider in sandesh). The T-3 / T-1 / T-0 cadence was a default “until business signs off”.",
+          "src": "aarakshan `docs/superpowers/plans/2026-08-03-bnpl-notifications.md`"
+        }
+      ]
+    },
+    {
+      "id": "play",
+      "title": "Try it",
+      "blocks": [
+        {
+          "type": "p",
+          "text": "The playground mirrors lenden's and aarakshan's rules. It starts with the collection job **off**, as on staging. Turn it on to see what the code would do."
+        },
+        {
+          "type": "widget",
+          "name": "bnplPlayground"
+        },
+        {
+          "type": "list",
+          "items": [
+            "Book, pay ₹2,000 twice, then press **Due date arrives** with the job off and then on.",
+            "Book, pay ₹2,000 towards it, turn the job on, then press **Due date arrives** and **Next day**: the ₹3,000 cancellation charge takes the balance below zero.",
+            "Turn the BNPL flag off and ask for temporary credit; then try to book with BNPL."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "data",
+      "title": "Data",
+      "blocks": [
+        {
+          "type": "callout",
+          "kind": "info",
+          "title": "Units.",
+          "text": "aarakshan `bookings.bnpl` holds **rupees** as decimals. lenden stores **[[paisa]]** (`amount`, `metadata.bnpl_remaining`). Dates in `bookings.bnpl` are RFC3339 **UTC** strings."
+        },
+        {
+          "type": "table",
+          "columns": [
+            "Table.column",
+            "Repo",
+            "What",
+            "Notes"
+          ],
+          "rows": [
+            [
+              "`bookings.bnpl` (JSONB, default `{}`)",
+              "aarakshan",
+              "The booking's BNPL block",
+              "Added in migration 000026. No separate table, no schedule table."
+            ],
+            [
+              "  `isbnplapplicable`",
+              "aarakshan",
+              "Terms were quoted on this booking",
+              "Not the agent flag of the same name"
+            ],
+            [
+              "  `isbnplopted`",
+              "aarakshan",
+              "Agent chose BNPL",
+              "Set even when the first payment failed"
+            ],
+            [
+              "  `firstpayment`, `remainingamount`",
+              "aarakshan",
+              "Rupees",
+              "Remaining goes down with each payment"
+            ],
+            [
+              "  `paymentduedate`",
+              "aarakshan",
+              "RFC3339 UTC",
+              "Cleared when fully paid"
+            ],
+            [
+              "  `cancellationcharges`",
+              "aarakshan",
+              "Rupees, from the fare-rule slab at booking time",
+              "Taken on auto-cancel"
+            ],
+            [
+              "  `firstpaymentdate`, `finalpaymentdate`",
+              "aarakshan",
+              "When the first and last money arrived",
+              "Final also set on auto-cancel"
+            ],
+            [
+              "  `paymentids`",
+              "aarakshan",
+              "Payments already applied",
+              "Idempotency list; stripped from API responses"
+            ],
+            [
+              "`bnplrule`",
+              "udaan",
+              "Rules: `name` (unique), `priority` (0), `status`, `conditions`, `output`, `archived`, `criteria_hash`",
+              "All rows deleted 21 Nov 2026; copy in `bnplrule_bak_48`"
+            ],
+            [
+              "  `output.outgoing.<CATEGORY>`",
+              "udaan",
+              "`bnplfee`, `firstpayment` (`{type, value, on}`), `buffer` (hours), `maxcreditdays`",
+              "karyalay writes `ALL` only"
+            ],
+            [
+              "`payment_transactions`",
+              "lenden",
+              "First payment: type PAY, metadata `{isbnplopted, booking_payment}`. Part payment: PAY, `{isbnplremaining}`. Job: BNPL / BNPL_CANCEL with a charge key",
+              "Only the first payment counts for the one-payment-per-booking key"
+            ],
+            [
+              "`ledger_entries`",
+              "lenden",
+              "Entry type `BNPL` (any payment on a plan) or `BNPL_CANCEL` (over-limit cancel charge)",
+              "`metadata.bnpl_remaining` = paisa still owed after the line"
+            ],
+            [
+              "`users.metadata.isbnplapplicable`",
+              "pehchan",
+              "Agent is BNPL-applicable (default false)",
+              "Also a JWT claim; returned by `/internal/users/names`"
+            ]
+          ],
+          "src": "aarakshan `contracts/models/bnpl_terms.go`; udaan `db/sql/schema.sql:120-131`, `migrations/000048_*`; lenden `payment/service.go:1502-1515`, `ledger/types.go:22-25, 84-85`; pehchan `db/types/user_metadata.go:15`"
+        }
+      ]
+    },
+    {
+      "id": "apis",
+      "title": "APIs, jobs, emails",
+      "blocks": [
+        {
+          "type": "table",
+          "columns": [
+            "Route",
+            "Repo",
+            "Who calls it",
+            "What it does"
+          ],
+          "rows": [
+            [
+              "`POST /rules/bnpl`, `PUT /rules/bnpl/{ruleId}`, `POST /rules/bnpl/list`",
+              "udaan",
+              "karyalay BNPL Rules (staff)",
+              "Create, edit, list rules with tab counts. No GET or delete."
+            ],
+            [
+              "`POST /payment` `{isbnplopted}`",
+              "lenden",
+              "gaganyan checkout",
+              "Create the order and take the first payment"
+            ],
+            [
+              "`POST /payment` `{isbnplremaining}`",
+              "lenden",
+              "gaganyan confirmation page; karyalay Pay now",
+              "Pay towards a BNPL booking (owner only)"
+            ],
+            [
+              "`POST /internal/credit/limit-in-force`",
+              "lenden",
+              "aarakshan",
+              "Limit + temporary credit; BNPL only when 0"
+            ],
+            [
+              "`POST /internal/charge`, `/internal/charge/lookup`",
+              "lenden",
+              "aarakshan job",
+              "Charge BNPL / BNPL_CANCEL with a key; read a past charge"
+            ],
+            [
+              "`POST /internal/orders/charge-info`",
+              "aarakshan",
+              "lenden",
+              "Amount, owner, status, first payment, remaining"
+            ],
+            [
+              "`POST /internal/book`, `/internal/book/hold`",
+              "aarakshan",
+              "lenden",
+              "Ticket or confirm a hold, with `isbnplopted`"
+            ],
+            [
+              "`POST /internal/orders/bnpl/settle-remaining`",
+              "aarakshan",
+              "lenden, job",
+              "Take an amount off `remainingamount` (0 = all), idempotent by payment id"
+            ],
+            [
+              "`GET /orders/bnpl/due-today`",
+              "aarakshan",
+              "Header (sharedComponentsUI)",
+              "`{due_today, count}` for the caller, IST today"
+            ],
+            [
+              "`POST /orders` `booking_type`, `bnpl_settled`",
+              "aarakshan",
+              "gaganyan home, karyalay Order List",
+              "Filter BNPL / full, settled / not"
+            ],
+            [
+              "`POST /pehchan/internal/users/names`",
+              "pehchan",
+              "lenden",
+              "Names plus `isbnplapplicable`"
+            ],
+            [
+              "`POST /internal/notify`",
+              "sandesh",
+              "aarakshan",
+              "Send a `bnpl_*` template"
+            ]
+          ]
+        },
+        {
+          "type": "table",
+          "columns": [
+            "Job",
+            "Where",
+            "Schedule",
+            "What"
+          ],
+          "rows": [
+            [
+              "`bnpl-collection` (`bnplcron.Runner.RunOnce`)",
+              "aarakshan",
+              "**None.** Unregistered on staging since `e222d68d` (26 Oct 2026)",
+              "T-3 / T-1 reminders, due-date charge, next-day auto-cancel"
+            ],
+            [
+              "Rule refresh (`rulerefresh`)",
+              "udaan",
+              "Every 30 s, in process",
+              "Reloads `bnplrule` when it changed, so a rule saved on one udaan copy reaches the others within 30 s"
+            ]
+          ],
+          "src": "aarakshan `e222d68d`; udaan `rules/rulerefresh/refresh.go:20`, `app/modules/handlers.go:236`"
+        }
+      ]
+    },
+    {
+      "id": "gotchas",
+      "title": "Gotchas",
+      "blocks": [
+        {
+          "type": "gotchas",
+          "items": [
+            {
+              "title": "Nothing collects BNPL on staging.",
+              "text": "The collection job is not registered, so due dates pass with no reminder, no charge and no cancel. Bookings stay SUCCESS with money owed until the agent pays. The header still shows “Due today”.",
+              "src": "aarakshan `e222d68d`; bolt `infra/STACK_GUIDE.md:470`"
+            },
+            {
+              "title": "There are no BNPL rules.",
+              "text": "Migration 000048 deleted every rule on 21 Nov 2026, so search attaches no BNPL terms until someone creates a rule in karyalay. The deleted rows are in `bnplrule_bak_48`.",
+              "src": "udaan `migrations/000048_drop_fare_reference_delete_bnpl_rules.up.sql:32-37`"
+            },
+            {
+              "title": "The agent flag is checked only by the screens.",
+              "text": "`isbnplapplicable` hides or shows BNPL in gaganyan and blocks temporary credit in lenden. udaan, aarakshan and lenden's pay path never read it: a cash agent without the flag who sends `isbnplopted` gets BNPL if a rule matches.",
+              "src": "gaganyan `utils/jwt.ts:73`; aarakshan `handler.go:2238`; lenden `service.go:1096-1117`"
+            },
+            {
+              "title": "UTC day for the job, IST day for the header.",
+              "text": "A due time between 00:00 and 05:30 IST is the previous UTC day, so the job would collect a day before the header says “due today”. The due-today spec says the cron's UTC behaviour was left unchanged on purpose.",
+              "src": "aarakshan `bnplcron/runner.go:137`; `bnpl_due_today.go:30`"
+            },
+            {
+              "title": "Staff can't pay for the agent.",
+              "text": "karyalay's “Pay now” sends the staff member's token; lenden only lets a booking's owner pay towards it, so it is refused with 403. It would work only with the agent's own token (e.g. an emulated session; inferred).",
+              "src": "karyalay `ordersSlice.ts:459`; lenden `service.go:1084-1090`"
+            },
+            {
+              "title": "Newest rule wins.",
+              "text": "The rule API has no priority, so all rules sit at 0 and ties go to the highest id. Specific category beats `ALL` beats the empty key, before priority.",
+              "src": "udaan `engine.go:308`; `evaluation.go:313-352`"
+            },
+            {
+              "title": "The auto-cancel charge is the one quoted at booking.",
+              "text": "The job takes `bnpl.cancellationcharges`, fixed at booking time from the fare rule, not the airline's charge on the day it cancels. It also closes the booking even if the airline cancel failed and went to ops.",
+              "src": "aarakshan `runner.go:241-259`"
+            },
+            {
+              "title": "The collection list doesn't check opt-in.",
+              "text": "`ListUnsettledBnplBookings` takes every SUCCESS booking with a remainder and a due date. Full-pay bookings are safe only because `clearBnplIfNotOpted` zeroed their remainder, and a failure there is only logged.",
+              "src": "aarakshan `queries/bookings.sql:145-153`; `handler.go:2544-2580`"
+            },
+            {
+              "title": "Two flags called isbnplapplicable.",
+              "text": "On the agent (pehchan) it means “may use BNPL”; on the booking (`bookings.bnpl`) it means “BNPL terms were quoted”.",
+              "src": "pehchan `user_metadata.go:15`; aarakshan `bnpl_terms.go:7`"
+            },
+            {
+              "kind": "docs",
+              "title": "The job is documented as running.",
+              "text": "lenden's plan (D-34 to D-36, B8 to B11), aarakshan's README and architecture.md and the notifications plan all describe the job collecting and cancelling. The code has not run it since 26 Oct.",
+              "src": "lenden `plans/2026-10-13-single-balance-limit.md` §5.6; aarakshan `README.md:299`, `architecture.md:72`"
+            },
+            {
+              "kind": "docs",
+              "title": "The due-schedule API doesn't exist.",
+              "text": "The 7 Sep spec defines `POST`/`GET /orders/bnpl/due-schedule` and `bnpl_due_schedule.go`. Neither the route, the handler nor the SQL is in the code.",
+              "src": "aarakshan `docs/superpowers/specs/2026-09-07-bnpl-due-schedule-design.md`; `order/registry.go:279-296`"
+            },
+            {
+              "kind": "docs",
+              "title": "Due-today and final-paid messages are never sent.",
+              "text": "The notifications plan and commit `fa738e2f` (“notify BNPL final paid after settle”) send T-0 and final-paid messages. Today `NotifyDueToday` and `NotifyFinalPaid` have no caller; the templates exist in sandesh.",
+              "src": "aarakshan `bnplcron/runner.go:154-188`; `bnplnotify/cron_adapter.go:27-33`"
+            },
+            {
+              "kind": "docs",
+              "title": "Settle-remaining moved to /internal and takes no agent token.",
+              "text": "The due-schedule spec says Pay Now goes “through Lenden then `POST /orders/bnpl/settle-remaining`”. The route is now `/internal/orders/bnpl/settle-remaining`, service secret only.",
+              "src": "aarakshan `order/registry.go:279-287`; commits `8f28be73`, `b0f60a8b`"
+            },
+            {
+              "kind": "docs",
+              "title": "Rule criteria are narrower than the admin spec.",
+              "text": "The karyalay spec lists Fare Reference Name and Account Code as BNPL criteria. udaan refuses both: account code since 15 Nov (`ad3a7a3b`), fare reference since 21 Nov (#622).",
+              "src": "karyalay `docs/superpowers/specs/2026-07-31-bnpl-rules-admin-design.md`; udaan `validator.go:18-27`"
+            },
+            {
+              "kind": "docs",
+              "title": "The admin page lives at a different URL.",
+              "text": "The spec says `/karyalay/user-management/bnpl-rules`; the page is `app/karyalay/bnpl-rules/page.tsx`, a standalone screen.",
+              "src": "karyalay `app/karyalay/bnpl-rules/page.tsx`; `constants/rbac/access/menu.ts:60`"
+            },
+            {
+              "kind": "docs",
+              "title": "Plan rule B1 says the flag decides; the backend uses only the limit.",
+              "text": "B1: “L 0, T 0, agent BNPL-applicable → BNPL offered”. The backend offers BNPL at limit in force 0 whether or not the flag is set.",
+              "src": "lenden `plans/2026-10-13-single-balance-limit.md` B1; aarakshan `handler.go:2238`"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glossary",
+      "title": "Glossary",
+      "blocks": [
+        {
+          "type": "glossary"
+        }
+      ]
+    },
+    {
+      "id": "read",
+      "title": "Read the code in this order",
+      "blocks": [
+        {
+          "type": "readOrder",
+          "items": [
+            {
+              "path": "aarakshan/cmd/contracts/models/bnpl_terms.go",
+              "why": "The whole state of a BNPL booking in 30 lines."
+            },
+            {
+              "path": "udaan/cmd/services/rules/bnpl/bnplutils.go",
+              "why": "How the due date and cancellation charge are worked out."
+            },
+            {
+              "path": "udaan/cmd/services/ruleengine/evaluation.go",
+              "why": "`EvaluateBnpl` (which rule), `CalculateBnplAmounts` / `ApplyBnplAmounts` (fee, first payment, remaining), from line 311 and 944."
+            },
+            {
+              "path": "udaan/cmd/services/rules/bnpl/validator.go",
+              "why": "What a rule may contain."
+            },
+            {
+              "path": "aarakshan/cmd/services/order/handler.go",
+              "why": "Offer at order create (1172), `CollectBnplDue` / `SettleBnplRemaining` (2104, 2153), `bnplOfferable` (2238), opt-in and clear (2472-2580)."
+            },
+            {
+              "path": "aarakshan/cmd/services/order/bnpl_payment.go",
+              "why": "`applyBnplPayment`: the one rule for taking money off the remainder."
+            },
+            {
+              "path": "lenden/cmd/services/payment/service.go",
+              "why": "`PayForBooking` from line 995: the first-payment and part-payment branches, then `confirmBnplPartPayment` / `settleBnplPartPayment` (1535-1576)."
+            },
+            {
+              "path": "aarakshan/cmd/services/bnplcron/runner.go",
+              "why": "The job as written: reminders, due-date charge, overdue cancel. Not wired up."
+            },
+            {
+              "path": "aarakshan/cmd/services/bnplnotify/vars.go",
+              "why": "Event → template names and variables."
+            },
+            {
+              "path": "gaganyan/src/store/epics/quickPayEpic.ts",
+              "why": "What the agent screens send for first and part payments."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ask",
+      "title": "Who to ask",
+      "blocks": [
+        {
+          "type": "people",
+          "rows": [
+            {
+              "area": "BNPL end to end: job, notifications, settle, udaan terms",
+              "who": "nehaairiq (git; most BNPL commits in aarakshan, udaan, lenden, sandesh)"
+            },
+            {
+              "area": "Product decisions: not live yet, rules deleted, D-numbers and B1-B11",
+              "who": "ashugupta-cto / ashu gupta (git)"
+            },
+            {
+              "area": "lenden payments and ledger",
+              "who": "nehaairiq (60), amishanegicodes (35), ashugupta-cto (11) — git, last 6 months, `payment/service.go`"
+            },
+            {
+              "area": "udaan rule engine",
+              "who": "nehaairiq (40), ashugupta-cto (34+15), vedant-tech / airiq-vedant (22)"
+            },
+            {
+              "area": "karyalay BNPL Rules page",
+              "who": "mridulshukla07 (24), nehaairiq (7), vaibhavarora-airIQ (7)"
+            },
+            {
+              "area": "gaganyan BNPL screens",
+              "who": "vaibhavarora-airIQ (26), navyagoyal2001 (16), Vaishnavi Kenge (14), akashtenguria-ai (12)"
+            },
+            {
+              "area": "Scheduling the job (bolt / EventBridge)",
+              "who": "ashugupta-cto, nehaairiq (git: `6502addc`, `e222d68d`)"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "open",
+      "title": "Open questions",
+      "blocks": [
+        {
+          "type": "list",
+          "items": [
+            "**When does BNPL go live, and who turns the job on?** The rules were deleted as “not live yet” and the job is unregistered. Is anything still blocking it (RL-722, the reminder cadence sign-off)?",
+            "**Is the remaining amount right for more than one passenger?** udaan works it out from the first fare option's **adult** fare (`SyncBnplRemaining(bnplTerms, &price.AdultFare)`) and does not scale it by passenger count or add child or infant fares. Worth checking with a 2-adult booking. `udaan search/engine/processor.go:451`.",
+            "**Does an agent who pays in full still pay the BNPL fee?** The fee is added to `totalfare` at search for every fare a rule covers, and aarakshan's order total “already carries bnplfee”. No code was found that removes it when the agent doesn't opt in; gaganyan only hides it in the breakdown. `udaan models/fare_totals.go:17`; aarakshan `entities/order.go:189`.",
+            "**What happens to the remainder when an agent cancels a BNPL booking?** The cancellation refund is worked out per passenger from what each “paid”, and nothing in cancellation reads `remainingamount`; settle-remaining still accepts a CANCELLED booking “with BNPL still owed”. The cancel email uses charges − first payment. Which is meant?",
+            "**Should the backend enforce `isbnplapplicable`?** Today only the screens read it.",
+            "**Is karyalay's “Pay now” meant to work for staff?** lenden refuses it unless the token is the agent's.",
+            "**Should the overdue charge be the airline's actual charge on the day of cancel** rather than the one quoted at booking?",
+            "**Are there BNPL rules on staging or production right now?** git cannot say; check `bnplrule` directly."
+          ]
+        }
+      ]
+    }
+  ]
+}
