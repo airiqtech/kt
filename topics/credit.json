@@ -1,0 +1,1358 @@
+{
+  "topic": "credit",
+  "title": "Credit",
+  "generated": "4 Dec 2026",
+  "lede": "How an agent's account, credit limit, temporary credit, billing cycles, bills and the overdue lock work, across lenden, pehchan, aarakshan, karyalay and gaganyan. For developers and PMs new to the feature. Everything below is clickable.",
+  "sources": [
+    {
+      "repo": "lenden",
+      "ref": "origin/staging",
+      "commit": "a8aa051"
+    },
+    {
+      "repo": "pehchan",
+      "ref": "origin/staging",
+      "commit": "e6551f0"
+    },
+    {
+      "repo": "aarakshan",
+      "ref": "origin/staging",
+      "commit": "43d5886f"
+    },
+    {
+      "repo": "karyalay",
+      "ref": "origin/staging",
+      "commit": "c6c4dfd5"
+    },
+    {
+      "repo": "gaganyan",
+      "ref": "origin/staging",
+      "commit": "84f7e758"
+    }
+  ],
+  "glossary": {
+    "account": "The one row every agent has in lenden `credit_accounts`. Holds limit, outstanding, status.",
+    "advance": "The agent's own money in the account: a positive balance. Spent before any credit.",
+    "available": "What the agent can spend now: balance + limit in force, never below 0.",
+    "balance": "What screens show: the opposite of stored outstanding. Positive = advance, negative = owes.",
+    "bill": "Also called statement. One agent's bill for one closed cycle, a row of `credit_cycle_snapshots`. Has its own due date.",
+    "billed": "The amount of a bill, fixed when the cycle closes: owed at close minus what older bills still have due.",
+    "block": "Manual finance action with a reason. Stops payments, even from advance. Money in still works.",
+    "BNPL": "Buy now, pay later: a per-booking option for agents with limit in force 0. Pay part at booking, the rest by a due date.",
+    "BSP": "IATA's Billing and Settlement Plan: how travel agents' airline sales are settled with airlines. India-BSP has fixed periods and remittance days.",
+    "cash agent": "An agent with a limit of 0. Spends only their own money (and any temporary credit).",
+    "category": "pehchan `users.category`: CASH_NON_DI, CASH_DI or CREDIT. Follows the credit limit; can't be changed by hand to or from CREDIT.",
+    "credit agent": "An agent with a limit above 0. Category CREDIT. Is on a cycle and gets bills.",
+    "cycle": "The billing period for a credit agent: BSP, BSP/3, 7/3, 1/2 or 1/5. Runs 00:00 to 23:59:59 IST.",
+    "deposit": "Money the agent sends to AirIQ's bank, approved by staff. Real money: pays bills.",
+    "DI": "Deposit incentive. CASH_DI agents may earn an incentive on deposits. Cash agents for credit purposes.",
+    "due": "What is still unpaid on a bill: billed − paid − adjusted. Stored as `outstanding` on the bill row.",
+    "IST": "India Standard Time. All credit time rules use it.",
+    "ledger": "`ledger_entries`: every money line, in and out, with the balance after it.",
+    "limit": "Sanctioned credit limit (`creditlimit`). 0 for cash agents.",
+    "limit in force": "Limit + temporary credit whose end time hasn't passed. Worked out on every read and payment.",
+    "lock": "Automatic: a bill past its lock time (12:00 IST the day after due) with more than ₹500 unpaid. Stops payments until paid.",
+    "outstanding": "The stored number on the account. Positive = owed, negative = advance. Screens show its opposite.",
+    "paisa": "1/100 of a rupee. The database stores money in paisa.",
+    "recall": "Taking back an approved deposit (e.g. a bounced cheque). Can push the account beyond the limit.",
+    "refund": "Money back for a cancelled booking. Lowers what is owed but never pays a bill.",
+    "remittance day": "The day AirIQ must pay airlines for a BSP period. BSP bills are due 2 days before it.",
+    "staff charge": "A charge staff take for the agent. When the account couldn't otherwise pay: max ₹2,000 each, with a reason.",
+    "temporary credit": "Extra headroom for a set time, approved by staff. Adds to the limit until its end time. Writes nothing to the ledger.",
+    "top-up": "Money the agent loads online through a payment gateway, net of the gateway fee. Real money: pays bills."
+  },
+  "sections": [
+    {
+      "id": "tldr",
+      "title": "TL;DR",
+      "blocks": [
+        {
+          "type": "tldr",
+          "items": [
+            "**Every agent has one account** in lenden. A [[cash agent]] is an account with a [[limit]] of 0; a [[credit agent]] has a limit above 0. Same account, same ledger, same pay path.",
+            "**What an agent can spend** = their own money ([[advance]]) + their limit + any [[temporary credit]] still running. The whole payment must fit.",
+            "**Credit agents are billed per [[cycle]].** Only deposits and top-ups pay [[bill|bills]]. A bill with more than ₹500 unpaid at 12:00 IST the day after its due date [[lock|locks]] the account until it is paid."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "plain",
+      "title": "In plain words",
+      "blocks": [
+        {
+          "type": "p",
+          "text": "AirIQ is a B2B travel platform. Travel agents log in to the agent portal (gaganyan) and book flights for their customers. Every booking is paid from the agent's AirIQ account, which lenden owns."
+        },
+        {
+          "type": "p",
+          "text": "Some agents pay up front: they load money (a [[deposit]] or an online [[top-up]]) and spend it. Trusted agents get a **credit line**: they book now and pay AirIQ later, on a schedule. **Credit** is the feature that manages that line: how much they may owe, when they are billed, when the bill is due, and what happens if they don't pay."
+        },
+        {
+          "type": "callout",
+          "kind": "info",
+          "title": "Analogy: a credit card.",
+          "text": "The limit is the card limit. A cycle is the statement period. The bill is the statement, with a due date. Pay late and the card is frozen until you pay. Unlike a card, the same account can also hold your own money (an advance), and that is spent first."
+        },
+        {
+          "type": "h3",
+          "text": "Why the cycles look like BSP"
+        },
+        {
+          "type": "p",
+          "text": "Airlines are paid through [[BSP]], IATA's settlement system. India-BSP has fixed periods and a [[remittance day]] on which AirIQ must pay the airlines. The default agent cycle copies those periods, and an agent's BSP bill is due 2 days before that remittance day, so AirIQ collects from agents before it pays airlines.",
+          "src": "lenden `cmd/services/credit/calendar.go:18-24`"
+        },
+        {
+          "type": "h3",
+          "text": "What changed recently"
+        },
+        {
+          "type": "list",
+          "items": [
+            "**13 Oct 2026, one account per agent.** Before, cash and credit agents had separate ledgers (a wallet vs a `LOAN` account) and switching meant draining the wallet. Now there is one account; cash vs credit is only the limit. Spec: `docs/superpowers/specs/2026-10-13-single-balance-limit-design.md`",
+            "**15 Nov 2026, #280.** New calendars (BSP, 7/3, 1/2, 1/5); only deposits and top-ups pay bills; the 95% rule replaced by “more than ₹500 unpaid at noon the day after the due date”. Commit `6b4b61c`"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "who",
+      "title": "Who is involved",
+      "blocks": [
+        {
+          "type": "serviceMap",
+          "width": 1000,
+          "height": 610,
+          "start": "lenden",
+          "caption": "lenden is the single source of truth for money. Every other service asks it or tells it; none keeps its own credit figure.",
+          "nodes": [
+            {
+              "id": "agent",
+              "label": "Travel agent",
+              "kind": "person",
+              "x": 130,
+              "y": 50,
+              "info": {
+                "about": "Books flights for customers. Sees their balance, available, bills and can ask for temporary credit."
+              }
+            },
+            {
+              "id": "staff",
+              "label": "Finance / ops staff",
+              "kind": "person",
+              "x": 130,
+              "y": 545,
+              "info": {
+                "about": "Set limits, decide requests, block accounts, extend due dates, read the finance reports."
+              },
+              "w": 230
+            },
+            {
+              "id": "gaganyan",
+              "label": "gaganyan",
+              "sub": "agent portal",
+              "x": 130,
+              "y": 180,
+              "info": {
+                "about": "Agent-facing Next.js portal: header balance, credit status, temporary credit request.",
+                "files": [
+                  "gaganyan/src/services/accountBalance.ts",
+                  "gaganyan/src/utils/creditStatus.ts",
+                  "gaganyan/src/hooks/useWalletCreditCalculation.ts"
+                ],
+                "people": "Nitin Tyagi, vaibhavarora-airIQ, amishanegicodes"
+              }
+            },
+            {
+              "id": "karyalay",
+              "label": "karyalay",
+              "sub": "staff portal",
+              "x": 130,
+              "y": 370,
+              "info": {
+                "about": "Staff Next.js portal: the agent's Credit tab, Credit Info, Credit Requests, Credit Statements, cycle details drawer.",
+                "files": [
+                  "karyalay/components/organisms/UserManagement/Credit/AgentCreditTab.tsx",
+                  "karyalay/components/organisms/UserManagement/Credit/CycleDetailsDrawer.tsx",
+                  "karyalay/app/karyalay/credit-info/page.tsx",
+                  "karyalay/app/karyalay/credit-request/page.tsx",
+                  "karyalay/app/karyalay/credit-statements/page.tsx"
+                ],
+                "people": "mridulshukla07, vaibhavarora-airIQ"
+              }
+            },
+            {
+              "id": "aarakshan",
+              "label": "aarakshan",
+              "sub": "bookings",
+              "x": 560,
+              "y": 180,
+              "info": {
+                "about": "Booking lifecycle. Charges the account when a booking is paid, refunds on cancellation, takes amendment and BNPL charges. No longer tracks credit per booking.",
+                "files": [
+                  "aarakshan/cmd/services/lenden/client.go"
+                ]
+              }
+            },
+            {
+              "id": "lenden",
+              "label": "lenden",
+              "sub": "account · ledger · cycles · bills",
+              "kind": "core",
+              "x": 560,
+              "y": 370,
+              "info": {
+                "about": "Owns the account, limit, temporary credit, cycles, bills, lock and block. Every rule on this page lives here.",
+                "files": [
+                  "lenden/cmd/services/credit/",
+                  "lenden/cmd/services/paymentmode/loan/loan.go",
+                  "lenden/cmd/services/credit/registry.go"
+                ],
+                "people": "amishanegicodes, nehaairiq, ashugupta-cto, Vaishnavi Kenge"
+              },
+              "w": 310
+            },
+            {
+              "id": "pehchan",
+              "label": "pehchan",
+              "sub": "users · JWT",
+              "x": 880,
+              "y": 250,
+              "info": {
+                "about": "Holds the agent's [[category]]. lenden sets it when the limit crosses 0; a hand change to or from CREDIT is refused.",
+                "files": [
+                  "pehchan/cmd/services/users/handler.go:774",
+                  "pehchan/cmd/contracts/user/constants.go"
+                ]
+              }
+            },
+            {
+              "id": "sandesh",
+              "label": "sandesh",
+              "sub": "emails",
+              "x": 880,
+              "y": 500,
+              "info": {
+                "about": "Email templates and sending: temporary credit requested/assigned/expired, limit and cycle changes, due and overdue reminders."
+              }
+            },
+            {
+              "id": "cron",
+              "label": "EventBridge → Lambda",
+              "sub": "schedule outside git",
+              "x": 560,
+              "y": 555,
+              "info": {
+                "about": "Runs lenden jobs on a schedule kept outside git. Each run is logged in `cron_runs`.",
+                "files": [
+                  "lenden/cmd/app/app.go:128"
+                ]
+              },
+              "w": 270
+            }
+          ],
+          "edges": [
+            {
+              "from": "agent",
+              "to": "gaganyan",
+              "label": "uses"
+            },
+            {
+              "from": "staff",
+              "to": "karyalay",
+              "label": "uses"
+            },
+            {
+              "from": "gaganyan",
+              "to": "aarakshan",
+              "label": "book",
+              "routes": [
+                "booking APIs"
+              ],
+              "dx": 0,
+              "dy": 0
+            },
+            {
+              "from": "gaganyan",
+              "to": "lenden",
+              "label": "report · requests",
+              "dx": -40,
+              "routes": [
+                "POST /credit/report",
+                "POST /credit/extra/request",
+                "POST /credit/extra/cancel",
+                "POST /credit/cycles/details"
+              ],
+              "dy": 0
+            },
+            {
+              "from": "karyalay",
+              "to": "lenden",
+              "label": "staff actions",
+              "routes": [
+                "POST /credit/account",
+                "POST /credit/account/limit",
+                "POST /credit/account/block",
+                "POST /credit/account/unblock",
+                "POST /credit/extra/assign",
+                "POST /credit/extra/approve",
+                "POST /credit/extra/reject",
+                "POST /credit/cycles/extend-due-date",
+                "POST /credit/info/list",
+                "POST /credit/statements/list",
+                "POST /credit/bsp/periods/list"
+              ],
+              "dx": 0,
+              "dy": 0
+            },
+            {
+              "from": "aarakshan",
+              "to": "lenden",
+              "label": "pay · refund · charge",
+              "dx": 95,
+              "routes": [
+                "POST /internal/payment/split",
+                "POST /internal/refund",
+                "POST /internal/charge",
+                "POST /internal/charge/lookup"
+              ],
+              "dy": 0
+            },
+            {
+              "from": "lenden",
+              "to": "pehchan",
+              "label": "set category",
+              "dy": -14,
+              "routes": [
+                "POST /internal/users/category"
+              ],
+              "dx": 0
+            },
+            {
+              "from": "pehchan",
+              "to": "lenden",
+              "label": "balances",
+              "dy": 26,
+              "routes": [
+                "POST /internal/credit/listing-balances"
+              ],
+              "dx": 0
+            },
+            {
+              "from": "lenden",
+              "to": "sandesh",
+              "label": "emails",
+              "dx": 0,
+              "dy": 0
+            },
+            {
+              "from": "cron",
+              "to": "lenden",
+              "label": "refresh · jobs",
+              "dx": 62,
+              "routes": [
+                "POST /internal/credit/cycles/refresh",
+                "POST /internal/credit/jobs/{job}/run"
+              ],
+              "dy": 0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pay",
+      "title": "How a payment works",
+      "blocks": [
+        {
+          "type": "formula",
+          "lines": [
+            "balance        = −outstanding            (positive = advance, negative = owes)",
+            "limit in force = limit + temporary credit still running",
+            "available      = max(0, balance + limit in force)"
+          ],
+          "src": "lenden `cmd/services/credit/math.go:14`, `limit_in_force.go`"
+        },
+        {
+          "type": "flow",
+          "title": "Pick a scenario, then press Play or step with ◀ ▶ (arrow keys work too). Click any step.",
+          "caption": "All of lenden's steps run in one database transaction with the account row locked. lenden `cmd/services/credit/account.go:203` (`debitLoan`), `:267` (`applyLoanDebit`).",
+          "lanes": [
+            {
+              "id": "ag",
+              "label": "Agent · gaganyan"
+            },
+            {
+              "id": "ar",
+              "label": "aarakshan"
+            },
+            {
+              "id": "le",
+              "label": "lenden"
+            }
+          ],
+          "scenarios": [
+            {
+              "name": "Pays from credit",
+              "ok": true,
+              "state": {
+                "before": {
+                  "Limit": "₹1,00,000",
+                  "Temporary": "₹0",
+                  "Balance": "−₹40,000",
+                  "Available": "₹60,000",
+                  "Amount": "₹50,000"
+                },
+                "after": {
+                  "Balance": "−₹90,000",
+                  "Available": "₹10,000"
+                }
+              },
+              "outcome": "Paid. All ₹50,000 is borrowed because the agent had no advance.",
+              "steps": [
+                {
+                  "from": "ag",
+                  "to": "ar",
+                  "label": "Confirm booking",
+                  "note": "The agent pays for a held booking in gaganyan."
+                },
+                {
+                  "from": "ar",
+                  "to": "le",
+                  "label": "POST /internal/payment/split",
+                  "note": "aarakshan sends the **order** amount. lenden charges the order amount, never what the request says (top-ups and BNPL part-payments are the exceptions).",
+                  "code": "aarakshan `cmd/services/lenden/client.go:428`"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Lock the account row",
+                  "note": "`SELECT … FOR UPDATE` on `credit_accounts`, so two payments can't spend the same money.",
+                  "code": "lenden `credit/account.go:267`"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Apply limit or cycle changes now due",
+                  "note": "An approved change whose next cycle has started is applied first, so this payment is checked against the new limit.",
+                  "code": "lenden `credit/scheduled.go`"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Write bills for ended cycles",
+                  "note": "If a cycle ended since the account was last touched, its bill is written now.",
+                  "code": "lenden `credit/statement_close.go:85`"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Blocked?  No",
+                  "result": "pass",
+                  "note": "Status is ACTIVE."
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Locked by an overdue bill?  No",
+                  "result": "pass",
+                  "note": "No bill is past its lock time with more than ₹500 unpaid.",
+                  "code": "lenden `credit/overdue.go`"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Fits in available?  Yes",
+                  "result": "pass",
+                  "note": "Available ₹60,000 = −₹40,000 + ₹1,00,000 + ₹0. ₹50,000 fits.",
+                  "code": "lenden `credit/math.go:37`"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "outstanding += amount, write ledger line",
+                  "note": "Balance −₹40,000 → −₹90,000. One ledger line for the full amount."
+                },
+                {
+                  "from": "le",
+                  "to": "ar",
+                  "label": "Paid",
+                  "reply": true
+                },
+                {
+                  "from": "ar",
+                  "to": "ag",
+                  "label": "Booking confirmed",
+                  "reply": true
+                }
+              ]
+            },
+            {
+              "name": "Uses advance first",
+              "ok": true,
+              "state": {
+                "before": {
+                  "Limit": "₹0",
+                  "Temporary": "₹10,000",
+                  "Balance": "+₹20,000",
+                  "Available": "₹30,000",
+                  "Amount": "₹25,000"
+                },
+                "after": {
+                  "Balance": "−₹5,000",
+                  "Available": "₹5,000"
+                }
+              },
+              "outcome": "Paid. ₹20,000 came from the agent's own money and only ₹5,000 was borrowed.",
+              "steps": [
+                {
+                  "from": "ag",
+                  "to": "ar",
+                  "label": "Confirm booking"
+                },
+                {
+                  "from": "ar",
+                  "to": "le",
+                  "label": "POST /internal/payment/split",
+                  "note": "Order amount ₹25,000."
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Lock, apply changes, write bills",
+                  "note": "Same preparation as every payment."
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Blocked? Locked?  No",
+                  "result": "pass",
+                  "note": "A cash agent with only temporary credit has no cycle, so there is no lock check at all."
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Fits in available?  Yes",
+                  "result": "pass",
+                  "note": "Available ₹30,000 = ₹20,000 advance + ₹0 limit + ₹10,000 temporary."
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Own money first, then borrow",
+                  "note": "₹20,000 from advance, ₹5,000 borrowed. Balance +₹20,000 → −₹5,000.",
+                  "code": "lenden `credit/math.go` `LoanDebtCreated`"
+                },
+                {
+                  "from": "le",
+                  "to": "ar",
+                  "label": "Paid",
+                  "reply": true
+                },
+                {
+                  "from": "ar",
+                  "to": "ag",
+                  "label": "Booking confirmed",
+                  "reply": true
+                }
+              ]
+            },
+            {
+              "name": "Account blocked",
+              "ok": false,
+              "state": {
+                "before": {
+                  "Status": "BLOCKED",
+                  "Balance": "+₹50,000",
+                  "Amount": "₹10,000"
+                }
+              },
+              "outcome": "Refused with **4305 “Credit account is not active”**, even though the agent has ₹50,000 of their own money.",
+              "steps": [
+                {
+                  "from": "ag",
+                  "to": "ar",
+                  "label": "Confirm booking"
+                },
+                {
+                  "from": "ar",
+                  "to": "le",
+                  "label": "POST /internal/payment/split"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Lock, apply changes, write bills"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Blocked?  Yes",
+                  "result": "fail",
+                  "note": "Finance blocked this account with a reason. A block stops all payments, including from advance. Money in, cancellations and the small staff charge still work.",
+                  "code": "lenden `credit/account.go` `validateAccountActive`, `Block` at `:401`"
+                },
+                {
+                  "from": "le",
+                  "to": "ar",
+                  "label": "Refused: 4305",
+                  "reply": true,
+                  "result": "fail"
+                },
+                {
+                  "from": "ar",
+                  "to": "ag",
+                  "label": "Payment failed",
+                  "reply": true,
+                  "result": "fail"
+                }
+              ]
+            },
+            {
+              "name": "Locked by overdue bill",
+              "ok": false,
+              "state": {
+                "before": {
+                  "Limit": "₹1,00,000",
+                  "Balance": "−₹90,000",
+                  "Bill S1 due": "₹30,000, lock time passed",
+                  "Amount": "₹5,000"
+                }
+              },
+              "outcome": "Refused with **4110 “Credit line locked”**. Available is ₹10,000, but the lock is checked first. A deposit or top-up that brings S1 to ₹500 or less unpaid lifts it; a refund does not.",
+              "steps": [
+                {
+                  "from": "ag",
+                  "to": "ar",
+                  "label": "Confirm booking"
+                },
+                {
+                  "from": "ar",
+                  "to": "le",
+                  "label": "POST /internal/payment/split"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Lock, apply changes, write bills"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Blocked?  No",
+                  "result": "pass"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Locked by an overdue bill?  Yes",
+                  "result": "fail",
+                  "note": "Bill S1 has ₹30,000 unpaid (more than ₹500) and its lock time, 12:00 IST the day after its due date, has passed. Each bill is checked on its own.",
+                  "code": "lenden `credit/overdue.go` `EvaluateStatementLock`, `LockAt`"
+                },
+                {
+                  "from": "le",
+                  "to": "ar",
+                  "label": "Refused: 4110",
+                  "reply": true,
+                  "result": "fail"
+                },
+                {
+                  "from": "ar",
+                  "to": "ag",
+                  "label": "Payment failed",
+                  "reply": true,
+                  "result": "fail"
+                }
+              ]
+            },
+            {
+              "name": "Over the limit",
+              "ok": false,
+              "state": {
+                "before": {
+                  "Limit": "₹1,00,000",
+                  "Balance": "−₹40,000",
+                  "Available": "₹60,000",
+                  "Amount": "₹70,000"
+                }
+              },
+              "outcome": "Refused with **BalanceShort** (“Credit limit exceeded”). There is no partial payment.",
+              "steps": [
+                {
+                  "from": "ag",
+                  "to": "ar",
+                  "label": "Confirm booking"
+                },
+                {
+                  "from": "ar",
+                  "to": "le",
+                  "label": "POST /internal/payment/split"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Lock, apply changes, write bills"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Blocked? Locked?  No",
+                  "result": "pass"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Fits in available?  No",
+                  "result": "fail",
+                  "note": "Available is ₹60,000. The **whole** ₹70,000 must fit.",
+                  "code": "lenden `credit/math.go:37` `ApplyLoanDebit`; error mapped in `paymentmode/loan/loan.go:556`"
+                },
+                {
+                  "from": "le",
+                  "to": "ar",
+                  "label": "Refused: BalanceShort",
+                  "reply": true,
+                  "result": "fail"
+                },
+                {
+                  "from": "ar",
+                  "to": "ag",
+                  "label": "Payment failed",
+                  "reply": true,
+                  "result": "fail"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "items": [
+            "One payment uses one mode. `WALLET` and `LOAN` are accepted as old names for `ACCOUNT`.",
+            "Only three things may go beyond the limit: a BNPL cancellation charge, a [[staff charge]] of up to ₹2,000 with a reason (`STAFF_CHARGE_CAP_RS`), and a deposit [[recall]]."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "play",
+      "title": "Play with an account",
+      "blocks": [
+        {
+          "type": "p",
+          "text": "Everything about money in, bills, the lock and temporary credit, live. Each action shows the rule that decided it and where it lives in the code."
+        },
+        {
+          "type": "widget",
+          "name": "creditPlayground"
+        },
+        {
+          "type": "list",
+          "items": [
+            "**Money in is never refused**, blocked or locked.",
+            "**Only deposits and top-ups pay bills**, oldest first. A refund lowers the balance but never pays a bill, so “book a refundable ticket, cancel it” can't be used to clear a bill.",
+            "**Billed** = owed at close − older bills' due, never below 0. It never changes afterwards; only paid and due move.",
+            "**Each bill is its own bill**, with its own due date. Unpaid amounts don't roll into the next one."
+          ],
+          "src": "lenden `credit/statement_apply.go:26` (`paysBills`), `:40` (`applyInflow`), `credit/statement_close.go:13` (`billedAtClose`)"
+        }
+      ]
+    },
+    {
+      "id": "cycles",
+      "title": "Cycles and bills",
+      "blocks": [
+        {
+          "type": "widget",
+          "name": "cycleCalendar"
+        },
+        {
+          "type": "table",
+          "columns": [
+            "Cycle type",
+            "Periods",
+            "Bill due"
+          ],
+          "rows": [
+            [
+              "**BSP**",
+              "1–7, 8–15, 16–22, 23–month end",
+              "2 days before the IATA remittance day for that period; 5 days after period end if the remittance calendar has no row"
+            ],
+            [
+              "**BSP/3**",
+              "Same as BSP",
+              "3 days after period end"
+            ],
+            [
+              "**7/3**",
+              "Monday–Sunday (crosses month ends)",
+              "The following Wednesday"
+            ],
+            [
+              "**1/2**, **1/5**",
+              "One day",
+              "2 or 5 days later"
+            ],
+            [
+              "3/1, 3/2",
+              "3-day blocks from the 1st",
+              "Legacy: keep running for accounts already on them; can't be assigned"
+            ]
+          ],
+          "src": "lenden `credit/cycle_calendar.go:49-72`, `calendar.go`"
+        },
+        {
+          "type": "stateMachine",
+          "title": "A bill's life. Click the buttons to move it along.",
+          "start": "ACTIVE",
+          "states": [
+            {
+              "id": "ACTIVE",
+              "label": "ACTIVE",
+              "desc": "The cycle is still running. Nothing is billed yet; bookings and refunds move the balance."
+            },
+            {
+              "id": "UNPAID",
+              "label": "UNPAID",
+              "desc": "The cycle closed with something owed. The bill is written with a fixed Billed amount and a due date still ahead."
+            },
+            {
+              "id": "OVERDUE",
+              "label": "OVERDUE",
+              "desc": "The due date passed with money still due. From 12:00 IST the next day, more than ₹500 unpaid locks the account."
+            },
+            {
+              "id": "PAID",
+              "label": "PAID",
+              "desc": "Nothing left due. `paidat` records when it reached 0."
+            }
+          ],
+          "transitions": [
+            {
+              "from": "ACTIVE",
+              "to": "UNPAID",
+              "action": "Cycle ends, agent owes",
+              "desc": "Bill written on the first touch after the cycle ends, or by credit-refresh."
+            },
+            {
+              "from": "ACTIVE",
+              "to": "PAID",
+              "action": "Cycle ends, nothing owed",
+              "desc": "Billed is 0, so the bill is paid at once."
+            },
+            {
+              "from": "UNPAID",
+              "to": "PAID",
+              "action": "Deposits / top-ups cover it",
+              "desc": "Real money paid it before the due date."
+            },
+            {
+              "from": "UNPAID",
+              "to": "OVERDUE",
+              "action": "Due date passes",
+              "desc": "Still money due after 23:59:59 IST on the due date."
+            },
+            {
+              "from": "OVERDUE",
+              "to": "PAID",
+              "action": "Deposits / top-ups cover it",
+              "desc": "Paid late; the lock lifts on the next payment attempt."
+            }
+          ],
+          "caption": "Statuses as stored on `credit_cycle_snapshots`. lenden `credit/cycle.go:24` (`DeriveCycleStatus`). The admin Credit Info list shows ACTIVE and PAID both as NO_DUE."
+        },
+        {
+          "type": "list",
+          "items": [
+            "A bill is written the first time the agent's account is read or changed after a cycle ends. The `credit-refresh` job writes bills for agents nobody touched.",
+            "The lock time is 12:00 IST the day after the due date, or exactly the extended time if staff extended it (at most 10 days past the original due date)."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "requests",
+      "title": "Requests",
+      "blocks": [
+        {
+          "type": "stateMachine",
+          "title": "Pick a request type, then raise and decide it.",
+          "start": "NONE",
+          "variantLabel": "Request type",
+          "variants": [
+            {
+              "id": "TEMP",
+              "label": "TEMPORARY_CREDIT_LIMIT: extra headroom for a while",
+              "effects": {
+                "PENDING": "Refused up front if the agent is BNPL-applicable or BLOCKED, or already has an open request. Owing money does **not** refuse it. The row records the agent's limit and balance at request time.",
+                "APPROVED": "Staff set the amount and the end time (required for agents with no cycle; default is the cycle end; a date with no time ends at 11:59 pm IST). **Available rises at once.** Nothing is written to the ledger. When the end time passes it stops counting; the expiry job only sends an email."
+              }
+            },
+            {
+              "id": "LIMIT",
+              "label": "UPDATE_CREDIT_LIMIT: change the sanctioned limit",
+              "effects": {
+                "APPROVED": "Takes effect from the agent's **next cycle**: approval only stamps `effectivefrom`, and the next read, payment or cron applies it. Crossing 0 also sets the pehchan category."
+              }
+            },
+            {
+              "id": "CYCLE",
+              "label": "UPDATE_CREDIT_CYCLE: move to BSP, BSP/3, 7/3, 1/2 or 1/5",
+              "effects": {
+                "APPROVED": "Takes effect from the next cycle, like a limit change."
+              }
+            },
+            {
+              "id": "DUE",
+              "label": "UPDATE_DUE_DATE: push one bill's due date",
+              "effects": {
+                "APPROVED": "The bill's due date moves, at most 10 days past the original. It then locks at exactly the new time."
+              }
+            }
+          ],
+          "states": [
+            {
+              "id": "NONE",
+              "label": "No request",
+              "desc": "Agent (or staff on their behalf) can raise one. One open request per type at a time (per cycle for due dates)."
+            },
+            {
+              "id": "PENDING",
+              "label": "PENDING",
+              "desc": "Waiting for staff to pick it up. The agent can still cancel it."
+            },
+            {
+              "id": "IN_REVIEW",
+              "label": "IN_REVIEW",
+              "desc": "Assigned to a reviewer. Only an assigned request can be approved or rejected."
+            },
+            {
+              "id": "APPROVED",
+              "label": "APPROVED",
+              "desc": "Decided. Who and when are stored."
+            },
+            {
+              "id": "REJECTED",
+              "label": "REJECTED",
+              "desc": "Decided with remarks. A new request can now be raised."
+            },
+            {
+              "id": "CANCELLED",
+              "label": "CANCELLED",
+              "desc": "Withdrawn by the agent before anyone picked it up."
+            }
+          ],
+          "transitions": [
+            {
+              "from": "NONE",
+              "to": "PENDING",
+              "action": "Raise",
+              "actor": "agent or staff",
+              "desc": "POST /credit/extra/request"
+            },
+            {
+              "from": "PENDING",
+              "to": "IN_REVIEW",
+              "action": "Assign",
+              "actor": "staff",
+              "desc": "POST /credit/extra/assign"
+            },
+            {
+              "from": "PENDING",
+              "to": "CANCELLED",
+              "action": "Cancel",
+              "actor": "agent",
+              "desc": "POST /credit/extra/cancel"
+            },
+            {
+              "from": "IN_REVIEW",
+              "to": "APPROVED",
+              "action": "Approve",
+              "actor": "staff, not the requester",
+              "desc": "POST /credit/extra/approve. Nobody approves their own request."
+            },
+            {
+              "from": "IN_REVIEW",
+              "to": "REJECTED",
+              "action": "Reject",
+              "actor": "staff",
+              "desc": "POST /credit/extra/reject with remarks."
+            }
+          ],
+          "caption": "One route per action so a permission can allow one without the others. lenden `credit/registry.go`, `credit/extra.go`, `credit/change_requests.go`, `credit/grant_expiry.go:28`."
+        }
+      ]
+    },
+    {
+      "id": "limit",
+      "title": "Limit, category, block",
+      "blocks": [
+        {
+          "type": "list",
+          "items": [
+            "Setting a limit above 0 makes the agent `CREDIT` in pehchan in the same action; setting it to 0 makes them `CASH_NON_DI`. If pehchan can't be reached when the first limit is set, nothing changes.",
+            "Setting the limit to 0 is allowed while the agent owes: their dues stay and they can't book until they pay. There is no “deactivate” any more.",
+            "**[[block|Block]]** is a manual finance action with a reason. It stops payments, including from the agent's own advance. The agent can still log in and see everything.",
+            "**Block ≠ lock.** Block is by a person; [[lock]] is automatic from an overdue bill and clears itself when the bill is paid."
+          ],
+          "src": "lenden `credit/account.go:25` (`setLimit`), `:401` (`Block`); pehchan `cmd/services/users/handler.go:774`"
+        }
+      ]
+    },
+    {
+      "id": "data",
+      "title": "Data",
+      "blocks": [
+        {
+          "type": "callout",
+          "title": "Units and signs.",
+          "text": "The database stores **[[paisa]]** (`int64`); APIs return **rupees**. `outstanding` > 0 means owed; every screen shows the flipped [[balance]]."
+        },
+        {
+          "type": "table",
+          "columns": [
+            "Table (lenden)",
+            "What it holds",
+            "Columns that matter"
+          ],
+          "rows": [
+            [
+              "`credit_accounts`",
+              "One row per agent: the account",
+              "`creditlimit`, `outstanding`, `status` (ACTIVE/BLOCKED), cycle type, latest block (who, when, why)"
+            ],
+            [
+              "`credit_accounts_aud`",
+              "History of every change to the account",
+              ""
+            ],
+            [
+              "`ledger_entries`",
+              "Every money line: booking, refund, deposit, top-up, charge, recall…",
+              "type, amount, balance after, reference, marks for over-limit lines"
+            ],
+            [
+              "`payment_transactions`",
+              "Payment records, incl. gateway top-ups",
+              "`payment_method` (`ACCOUNT`; old `WALLET`/`LOAN`)"
+            ],
+            [
+              "`credit_cycle_snapshots`",
+              "One bill per agent per closed cycle",
+              "`billed` (fixed), `paid`, `adjusted`, `outstanding` (= due), `duedate`, `paidat`, `applied` (JSON: which deposit paid how much), opening/closing balance, extension details"
+            ],
+            [
+              "`bsp_periods`, `bsp_remittance_days`",
+              "The IATA BSP calendar and remittance days",
+              "Used for BSP due dates"
+            ],
+            [
+              "`credit_extra_requests`",
+              "Temporary credit requests and grants",
+              "amount, `expiresat`, limit and balance at request time, decided by/at"
+            ],
+            [
+              "`credit_limit_requests`, `credit_cycle_requests`, `credit_duedate_requests`",
+              "Limit, cycle and due-date change requests",
+              "effective from, decided by/at"
+            ],
+            [
+              "`cron_runs`",
+              "Log of each job run",
+              ""
+            ],
+            [
+              "`userwallet`",
+              "Old wallet; copied into accounts by the migration, no longer written",
+              "Don't use"
+            ]
+          ]
+        },
+        {
+          "type": "p",
+          "text": "Outside lenden: pehchan `users.category` (`CASH_NON_DI`, `CASH_DI`, `CREDIT`). aarakshan `bookings.credit` is no longer written or read."
+        }
+      ]
+    },
+    {
+      "id": "apis",
+      "title": "APIs, jobs, emails",
+      "blocks": [
+        {
+          "type": "table",
+          "columns": [
+            "Route",
+            "Who calls it",
+            "What it does"
+          ],
+          "rows": [
+            [
+              "`POST /credit/account`",
+              "Staff",
+              "Set an agent's limit (0 allowed) and cycle; writes pehchan category"
+            ],
+            [
+              "`POST /credit/account/limit`, `/limit/history`",
+              "Staff",
+              "Edit the limit; audited history"
+            ],
+            [
+              "`POST /credit/account/block`, `/unblock`",
+              "Finance",
+              "Block with a reason; unblock"
+            ],
+            [
+              "`POST /credit/report`",
+              "Agent (self), staff",
+              "Account figures plus cycles"
+            ],
+            [
+              "`POST /credit/extra/request`, `/cancel`, `/list`",
+              "Agent or staff",
+              "Raise, cancel, list the four request types"
+            ],
+            [
+              "`POST /credit/extra/assign`, `/approve`, `/reject`",
+              "Staff (separate permissions each)",
+              "Decide a request"
+            ],
+            [
+              "`POST /credit/cycles/extend-due-date`",
+              "Staff",
+              "Extend one bill's due date"
+            ],
+            [
+              "`POST /credit/cycles/details`",
+              "Agent, staff",
+              "One bill: ledger lines and which payments paid it"
+            ],
+            [
+              "`POST /credit/info/list`, `/credit/statements/list`",
+              "Staff",
+              "Credit Info and Credit Statements screens"
+            ],
+            [
+              "`POST /credit/bsp/periods/list`, `/update`",
+              "Staff",
+              "BSP remittance calendar"
+            ],
+            [
+              "`POST /internal/credit/limit-in-force`",
+              "Services (BNPL)",
+              "Limit + temporary credit for an agent"
+            ],
+            [
+              "`POST /internal/credit/listing-balances`",
+              "pehchan",
+              "Balances for a page of the user list"
+            ],
+            [
+              "`POST /internal/payment/split`, `/internal/refund`, `/internal/charge`",
+              "aarakshan",
+              "Pay, refund, charge (amendments, BNPL, staff charge)"
+            ]
+          ],
+          "src": "lenden `credit/registry.go`; aarakshan `cmd/services/lenden/client.go`"
+        },
+        {
+          "type": "table",
+          "caption": "Jobs: triggered by EventBridge → a cron-trigger Lambda (schedule outside git); each run logged in `cron_runs`. lenden `cmd/app/app.go:128`.",
+          "columns": [
+            "Job",
+            "What it does"
+          ],
+          "rows": [
+            [
+              "`credit-refresh`",
+              "Writes bills for agents nobody touched since their cycle ended"
+            ],
+            [
+              "`credit-temp-expiry`",
+              "Emails agents whose temporary credit ended. **Only mails:** expiry itself happens at read time"
+            ],
+            [
+              "`credit-due-reminder`",
+              "Emails agents whose bill is due"
+            ],
+            [
+              "`credit-overdue-reminder`",
+              "Emails agents whose bill is overdue"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "gotchas",
+      "title": "Gotchas",
+      "blocks": [
+        {
+          "type": "gotchas",
+          "items": [
+            {
+              "kind": "docs",
+              "title": "The lock is not 95% any more.",
+              "text": "The 13 Oct plan says a bill locks below 95% paid. Since #280 (15 Nov) it locks when more than ₹500 is unpaid at 12:00 IST the day after the due date.",
+              "src": "lenden `credit/overdue.go`; commit `6b4b61c`"
+            },
+            {
+              "kind": "docs",
+              "title": "Refunds don't pay bills.",
+              "text": "The plan (section 11, ST-6) applies a refund to the bill holding its booking. The code only lets DEPOSIT and TOPUP pay bills.",
+              "src": "lenden `credit/statement_apply.go:26`"
+            },
+            {
+              "kind": "docs",
+              "title": "A recalled deposit leaves a paid bill paid.",
+              "text": "The plan's scenario S8 says the bill goes back to due. The code reverses parts only on bills still open.",
+              "src": "lenden `credit/statement_apply.go:81`; commit `e89a1cd`"
+            },
+            {
+              "title": "Two signs.",
+              "text": "`outstanding` in the DB is positive when owed; the balance on screen is the opposite. Most credit bugs are a sign flip."
+            },
+            {
+              "title": "Paisa vs rupees.",
+              "text": "The DB stores paisa; the API returns rupees."
+            },
+            {
+              "title": "The code still says “loan”.",
+              "text": "The pay mode is `LoanPaymentMode` and functions are `DebitLoan…`, but it is the one account for every agent, cash or credit."
+            },
+            {
+              "title": "Temporary credit expiry writes nothing.",
+              "text": "It is summed at read time (`SumActiveExtraCredit`). The expiry cron only sends emails."
+            },
+            {
+              "title": "Bills are written lazily.",
+              "text": "A bill appears when the account is first touched after the cycle ends, or when `credit-refresh` runs. Don't expect a row the instant a cycle ends."
+            },
+            {
+              "title": "Limit and cycle changes wait for the next cycle.",
+              "text": "Approval only stamps `effectivefrom`; whichever read, payment or cron comes first applies it.",
+              "src": "lenden `credit/scheduled.go`"
+            },
+            {
+              "title": "Category is not yours to set.",
+              "text": "pehchan refuses a hand change to or from CREDIT; change the limit instead."
+            },
+            {
+              "title": "DI means deposit incentive.",
+              "text": "`CASH_DI` agents can earn one; they are cash agents for credit purposes."
+            },
+            {
+              "title": "“Credit Card Management” in karyalay is a different feature",
+              "text": "(managing payment cards), not agent credit."
+            },
+            {
+              "title": "Old names still accepted.",
+              "text": "`WALLET`/`LOAN` for `ACCOUNT`; category `CASH`/`DI` for `CASH_NON_DI`/`CASH_DI` (one release)."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glossary",
+      "title": "Glossary",
+      "blocks": [
+        {
+          "type": "glossary"
+        }
+      ]
+    },
+    {
+      "id": "read",
+      "title": "Read the code in this order",
+      "blocks": [
+        {
+          "type": "readOrder",
+          "items": [
+            {
+              "path": "lenden/cmd/services/credit/math.go",
+              "why": "balance, available, how much is borrowed. 50 lines; the whole model."
+            },
+            {
+              "path": "lenden/cmd/services/credit/account.go",
+              "why": "`debitLoan`, `applyLoanDebit`, `CreditInflow`, `Block`: the pay and money-in paths."
+            },
+            {
+              "path": "lenden/cmd/services/credit/overdue.go",
+              "why": "the lock."
+            },
+            {
+              "path": "lenden/cmd/services/credit/statement_close.go",
+              "why": "writing bills (`billedAtClose`)."
+            },
+            {
+              "path": "lenden/cmd/services/credit/statement_apply.go",
+              "why": "paying bills and recalls."
+            },
+            {
+              "path": "lenden/cmd/services/credit/cycle_calendar.go",
+              "why": "cycle types and due dates (with `calendar.go` for BSP remittance)."
+            },
+            {
+              "path": "lenden/cmd/services/credit/extra.go",
+              "why": "requests and temporary credit (with `change_requests.go`, `grant_expiry.go`)."
+            },
+            {
+              "path": "lenden/cmd/services/credit/scheduled.go",
+              "why": "how approved changes land at the next cycle."
+            },
+            {
+              "path": "lenden/cmd/services/paymentmode/loan/loan.go",
+              "why": "how a payment reaches the credit service; staff charge; error mapping."
+            },
+            {
+              "path": "lenden/docs/superpowers/plans/2026-10-13-single-balance-limit.md",
+              "why": "the *why* (sections 1, 5, 11). Superseded where #280 changed it; see Gotchas."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ask",
+      "title": "Who to ask",
+      "blocks": [
+        {
+          "type": "people",
+          "caption": "From git history on `origin/staging` since June 2026 (commit counts). Git usernames: map them to people yourself.",
+          "rows": [
+            {
+              "area": "lenden credit, ledger, pay",
+              "who": "amishanegicodes (84), nehaairiq / Neha (91), ashugupta-cto (24), Vaishnavi Kenge (13)"
+            },
+            {
+              "area": "Product decisions (#280 and the D-numbers)",
+              "who": "ashugupta-cto"
+            },
+            {
+              "area": "karyalay credit screens",
+              "who": "mridulshukla07 (34), vaibhavarora-airIQ (32), amishanegicodes (15), ashugupta-cto (14)"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "open",
+      "title": "Open questions",
+      "blocks": [
+        {
+          "type": "list",
+          "items": [
+            "The EventBridge schedule for each job (how often `credit-refresh` runs) is not in git.",
+            "The product PRD “Credit Cycle Management” is referenced by the specs but isn't in any repo.",
+            "The decision ids in code comments after #280 (D2, D3, D10, D11, D13, D14) don't match the D-numbers in the 13 Oct plan. Where are they recorded?",
+            "Should the 13 Oct plan be updated where #280 superseded it (95%, refunds paying bills, recall)?"
+          ]
+        }
+      ]
+    }
+  ]
+}
