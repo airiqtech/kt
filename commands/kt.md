@@ -1,12 +1,43 @@
 ---
 description: Make a KT page (plain-language PRD + interactive diagrams) for one AirIQ feature, across all repos
-argument-hint: <topic>  e.g. credit, bnpl, deposit, refund, gst-claim
+argument-hint: <topic> [refresh]  e.g. credit, bnpl, deposit, refund, gst-claim
 ---
 
 # /kt: knowledge-transfer page for one feature
 
 Topic: **$ARGUMENTS**
-(If `$ARGUMENTS` was not filled in, the topic is the text typed after `/kt`. If there is none, ask for it.)
+(If `$ARGUMENTS` was not filled in, the topic is the text typed after `/kt`. If there is none, ask for it.
+If the word `refresh` follows the topic, skip the shortcut in step 0 and update the existing page.)
+
+## 0. Does the page already exist?
+
+Do this before any research. A finished page saves the user an hour.
+
+1. `git -C kt fetch --quiet origin`, then list the published topics with their titles:
+   `git -C kt ls-tree --name-only origin/main topics/ | grep '\.json$'` and, for each,
+   `git -C kt show origin/main:topics/<t>.json | head -c 300` to read its `title`.
+2. **Same feature under another name?** (`bnpl` vs `pay-later`, `deposit` vs `topup`.) If one
+   matches, tell the user and use that name.
+3. **Published** (`origin/main:topics/<topic>.json` exists) and no `refresh`: do **not** research or
+   rewrite it. Give them the page:
+   - If `kt/topics/<topic>.json` has local edits (`git -C kt status --porcelain topics/`), build those and
+     say so. Otherwise take the published copy without touching anything else:
+     `git -C kt checkout origin/main -- topics/<topic>.json` (and `topics/<topic>.widgets.js` if it
+     exists on origin/main).
+   - `node kt/build.mjs <topic>`, then open `kt/dist/<topic>.html`.
+   - **Is it still current?** For each `readOrder` path (`<repo>/<file>`), using that repo's commit
+     from `sources`: `git -C <repo> log --oneline <commit>..origin/staging -- <file>`.
+   - Reply with: the page path, its `generated` date and the commits it was built from, the TL;DR,
+     and either "the code it describes has not changed since" or the commits that touched it
+     ("3 commits to lenden credit since, e.g. `abc123 change lock time`; run `/kt <topic> refresh`
+     to update it"). Then stop.
+4. **Someone is writing it:** if a branch `origin/kt/<topic>` exists, show who and when
+   (`git -C kt log -1 --format='%an, %ar' origin/kt/<topic>`) and suggest asking them or waiting for
+   their PR. Continue only if the user says so.
+5. **`refresh`:** start from the published JSON, re-check every claim against current staging, change
+   only what changed, and update `generated` and `sources`.
+6. Otherwise it is new: carry on with step 1. Suggest the user creates and pushes the branch
+   `kt/<topic>` early so others see it is taken.
 
 You are writing for a developer or PM who is new to this feature and probably new to the airline
 industry. They should finish the page able to explain the feature, find the code, and know whom to
@@ -93,4 +124,5 @@ repo's ref and short commit.
 2. Open `kt/dist/<topic>.html` and click through each map node, flow scenario and widget.
 
 When done, reply with the page path, the five most important things the page says, and every place
-where the code contradicted the docs.
+where the code contradicted the docs. Remind them to commit the topic files on a branch named
+`kt/<topic>` and open a PR.

@@ -18,9 +18,14 @@ Open the folder that holds your repos in Claude Code or Cursor, then:
 /kt bnpl
 ```
 
-It reads each repo's `origin/staging`, writes `kt/topics/bnpl.json`, builds `kt/dist/bnpl.html`
-and opens it. Check it, especially the "Docs ≠ code" notes, then open a PR with the topic file
-so the feature's owner can review it.
+**If the page already exists** on `main`, /kt doesn't rewrite it. It builds and opens the published
+page, and tells you whether the code has changed since it was made. `/kt bnpl refresh` updates it.
+If someone has a `kt/bnpl` branch, /kt tells you who is writing it.
+
+**If it's new**, it reads each repo's `origin/staging`, writes `kt/topics/bnpl.json`, builds
+`kt/dist/bnpl.html` and opens it. Work on a branch named `kt/bnpl` and push it early, so others see
+the topic is taken. Check the page, especially the "Docs ≠ code" notes, then open a PR with the
+topic file so the feature's owner can review it.
 
 Rebuild by hand: `node kt/build.mjs` (all topics) or `node kt/build.mjs bnpl`.
 
