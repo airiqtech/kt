@@ -1,0 +1,1698 @@
+{
+  "topic": "payment-ledger",
+  "title": "Payment ledger",
+  "generated": "7 Dec 2026",
+  "lede": "How every rupee that moves on an agent's account becomes one line on their statement: who writes the line, what it stores, how it is read back as a passbook, and what may change after it is written. Covers lenden (writer and reader), aarakshan (bookings, refunds, amendments), and the karyalay Payment Ledger screen. For developers and PMs new to the feature. Everything below is clickable.",
+  "sources": [
+    {
+      "repo": "lenden",
+      "ref": "origin/staging",
+      "commit": "56e7951"
+    },
+    {
+      "repo": "aarakshan",
+      "ref": "origin/staging",
+      "commit": "930d8113"
+    },
+    {
+      "repo": "karyalay",
+      "ref": "origin/staging",
+      "commit": "efffbbbf"
+    },
+    {
+      "repo": "gaganyan",
+      "ref": "origin/staging",
+      "commit": "ca8b09af"
+    },
+    {
+      "repo": "sharedComponentsUI",
+      "ref": "origin/uat",
+      "commit": "af8f75a"
+    }
+  ],
+  "glossary": {
+    "abort": "A booking that failed after it was paid (the airline did not issue the ticket). aarakshan gives the money back as a refund with reason `abort`.",
+    "account": "The one row every agent has in lenden's `account` table (it was called `credit_accounts`). Holds the limit and the outstanding. See the Credit page.",
+    "adjustment": "A credit finance adds to an agent's account by hand (`POST /adjust`), with a reason. Shown as “Credit from AirIQ: …”.",
+    "amendment": "A change to a booking after it was ticketed: an add-on, a date change, a cancellation. Has its own id, starting `AMD`.",
+    "backfill": "The tech-only job that rewrites stored particulars to the current wording (`POST /ledger/particulars-backfill`). Changes the sentence only, never money.",
+    "bill": "A credit agent's bill for one closed cycle (a row of `credit_cycle_statements`). Only deposits and top-ups pay it. See the Credit page.",
+    "BNPL": "Buy now, pay later: pay part of a booking now and the rest by a due date. Its lines carry what is still owed on the plan.",
+    "booking id": "aarakshan's order id for a booking, e.g. `AIOR…`. The document most booking lines name.",
+    "cheque rejection charge": "A bank charge finance may take when a cheque deposit bounces. Debited even past the limit; added to the oldest unpaid bill. New on 4 Dec 2026.",
+    "deposit": "Money the agent sends to AirIQ's bank (NEFT, RTGS, cash, cheque) and staff approve. A cash deposit is credited minus a fee and GST.",
+    "entry type": "The Type column of a line: BOOKING, REFUND, DEPOSIT, TOPUP, and 14 more. Stored as `entry_type`.",
+    "GST": "Goods and Services Tax. Here: the 18% added on AirIQ's fee for a cash deposit or an online top-up.",
+    "idempotent": "Safe to repeat: sending the same request twice moves money once. In the ledger this comes from the unique source key.",
+    "incentive": "A deposit incentive: a small percentage AirIQ credits to some agents on a deposit or top-up. Comes with a TDS line.",
+    "ledger line": "One row of lenden's `ledger_entries`: one money movement, its signed amount and the balance right after it.",
+    "NEFT": "National Electronic Funds Transfer, the usual Indian bank-to-bank transfer. Each has a UTR.",
+    "opening balance": "The first line of every statement page: what the agent held before the first line shown. Worked out on read, not stored (except the migration's seed lines).",
+    "outstanding": "The number stored on the account. Positive = the agent owes. The ledger's running balance is its opposite.",
+    "paisa": "1/100 of a rupee. The database stores every amount in paisa; `POST /ledger` returns rupees.",
+    "particulars": "The sentence that says what the line was, e.g. “Lakshay Pandit, DEL-BOM, 17 Sep 2026, 6E 5038, PNR G96YJZ”.",
+    "payment gateway": "The online payment provider for top-ups: Cashfree, PhonePe, Pine Labs, Razorpay.",
+    "PNR": "Passenger Name Record: the airline's 6-character booking code. It exists only after the ticket is issued, which is after the money moves.",
+    "recall": "Staff taking back an approved deposit (for example a reversed transfer). Debits what the deposit credited, even past the limit.",
+    "reference number": "How a deposit request is shown to people: `AIDP000305` (deposit), `AITU000302` (top-up), `AIIN000310` (incentive). The line stores only `305`.",
+    "refid": "The one document a line names: a booking id, an amendment id, or a deposit request number. Used for the Reference column and the filter.",
+    "role T": "The Tech role in pehchan. The only role allowed to start the particulars backfill.",
+    "running balance": "`balance_after`: the agent's balance immediately after this line, frozen when the line was written. Negative = the agent owes.",
+    "service secret": "The `X-Service-Secret` header that lets one AirIQ service call another's `/internal/...` route without a user login.",
+    "source key": "`source_key`: a unique key per money movement (`charge:…`, `refund:…`, `txn:…`, `deposit-incentive:…`). A second insert with the same key adds nothing.",
+    "SSR": "Special Service Request: an add-on such as extra baggage, a meal or a seat, sold after booking.",
+    "staff charge": "A debit staff take from an agent's account (`POST /charge/staff`) with a reason. Shown as “Charged by AirIQ: …”.",
+    "TDS": "Tax Deducted at Source: income tax AirIQ keeps back from an incentive. Stored as its own line, shown inside the incentive's row.",
+    "top-up": "Money the agent adds online through a payment gateway. Credited as the amount asked for; the fee and GST are charged on top.",
+    "UTR": "Unique Transaction Reference: the bank's id for a NEFT, RTGS or IMPS transfer. Printed on deposit lines."
+  },
+  "sections": [
+    {
+      "id": "tldr",
+      "title": "TL;DR",
+      "blocks": [
+        {
+          "type": "tldr",
+          "items": [
+            "**Every money movement on an agent's [[account]] writes one [[ledger line]]** in lenden's `ledger_entries`, inside the same database transaction as the movement. If the line cannot be written, the money does not move.",
+            "**A line stores a signed amount and the [[running balance]] after it, frozen at write time.** Debits are negative, credits positive, both in [[paisa]]. The statement is read straight from those rows and never re-added, so any page reconciles on its own.",
+            "**Agents and staff read it on karyalay's Payment Ledger screen** (`POST /ledger`). After a line is written only two things may change: the sentence ([[particulars]]) and, for an SSR charge, the document it names ([[refid]]). Amounts and balances never change."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "plain",
+      "title": "In plain words",
+      "blocks": [
+        {
+          "type": "p",
+          "text": "AirIQ is a B2B travel platform. Travel agents book flights and hotels for their customers and pay from their AirIQ [[account]], which lenden owns (the Credit page explains the account, the limit and bills). Money moves on that account for many reasons: a booking, a refund, a [[deposit]], an online [[top-up]], an [[incentive]], a [[staff charge]], a [[recall]]."
+        },
+        {
+          "type": "p",
+          "text": "The **payment ledger** is the record of all of it: one line per movement, oldest first, with the balance after each line. Agents use it to match AirIQ against their own books; finance uses it to answer “where did this money go?”; the credit feature uses it to pay bills and to list a cycle's transactions."
+        },
+        {
+          "type": "callout",
+          "kind": "info",
+          "title": "Analogy: a bank passbook.",
+          "text": "Each line has a date, a description, money out, money in and the balance after it. The bank never re-adds the book: the balance was printed when the line was. You can only add lines; a mistake is fixed by a new line (a refund, a recall), not by editing an old one."
+        },
+        {
+          "type": "h3",
+          "text": "Why it is built this way (inferred from code comments)"
+        },
+        {
+          "type": "list",
+          "items": [
+            "**Same transaction as the money.** A missing line would break every running balance after it and could not be rebuilt later, so lenden prefers to fail the payment and let the agent retry. `ledger/writer.go:15`",
+            "**Balance frozen at write time.** Filtering, sorting or paging cannot change what the statement says, and a page reconciles by itself. `migrations/000021_ledger_entries.up.sql:3`",
+            "**Unique [[source key]].** A redelivered gateway webhook or a retried approval collides on the key instead of paying twice. `migrations/000021_ledger_entries.up.sql:26`"
+          ]
+        },
+        {
+          "type": "h3",
+          "text": "What changed recently"
+        },
+        {
+          "type": "list",
+          "items": [
+            "**26 Aug 2026, ledger created** (`87c2ec1`). Separate WALLET and CREDIT ledgers; every wallet got an “Opening Balance” line. History before that was not rebuilt.",
+            "**14–16 Oct 2026, one account per agent** (`e080f18`, `410561d`, `53e3f4a`). WALLET and CREDIT lines became one statement; `ledger_type`, `direction` and `corresponding_id` were dropped. The amount became signed, and each line names one document ([[refid]]). Each account got an “Opening balance after single-account migration” line.",
+            "**14 Oct 2026, money in pays bills** (`f68d582`). A DEPOSIT or TOPUP line pays closed bills in the same transaction it is written in.",
+            "**16–17 Nov 2026, sentences in the agent's words** (#306). New [[particulars]] for every type, the [[backfill]] job, credit/debit/net for the whole window, an incentive and its TDS as one row.",
+            "**18 Nov 2026, AIDP/AITU/AIIN** (`228f9bc`). Deposit lines show a [[reference number]]; the filter accepts it.",
+            "**3–4 Dec 2026, fees and cheques** (`97de590`, `fd92831`, `88ecd1a`, `18b69ea`). Top-up and cash-deposit lines name the AirIQ fee and GST; a new type, CHEQUE_REJECTION."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "who",
+      "title": "Who is involved",
+      "blocks": [
+        {
+          "type": "serviceMap",
+          "width": 1000,
+          "height": 640,
+          "start": "lenden",
+          "caption": "lenden writes and reads every line. aarakshan tells it about bookings; karyalay shows it. Click a box or an arrow.",
+          "nodes": [
+            {
+              "id": "agent",
+              "label": "Travel agent",
+              "kind": "person",
+              "x": 130,
+              "y": 50,
+              "info": {
+                "about": "Reads their own statement on karyalay's Payment Ledger (sidebar Credit → Payment Ledger). Opens with the last 7 days. Cannot read anyone else's."
+              }
+            },
+            {
+              "id": "staff",
+              "label": "Finance / ops / tech",
+              "kind": "person",
+              "x": 130,
+              "y": 590,
+              "w": 230,
+              "info": {
+                "about": "Finance lands on Payment Ledger after login and reads any agent's statement. Approves deposits, recalls, charges, credits. Tech (role T) runs the particulars backfill.",
+                "files": [
+                  "gaganyan/src/utils/loginRedirect.ts:11"
+                ]
+              }
+            },
+            {
+              "id": "gaganyan",
+              "label": "gaganyan",
+              "sub": "agent portal",
+              "x": 130,
+              "y": 175,
+              "info": {
+                "about": "Has **no** statement screen. Its sidebar links agents to karyalay. A booking's own page shows a BookingTimeline, which its comment says replaced a per-booking payment ledger.",
+                "files": [
+                  "gaganyan/src/components/organisms/airiq/booking/bookingconfirmation-v2/BookingTimeline.tsx:34",
+                  "sharedComponentsUI/src/constants.ts:1598"
+                ]
+              }
+            },
+            {
+              "id": "karyalay",
+              "label": "karyalay",
+              "sub": "Payment Ledger screen",
+              "x": 130,
+              "y": 400,
+              "w": 220,
+              "info": {
+                "about": "The statement screen for agents and staff: filters (agent, dates, types), summary cards, the table, the line drawer, CSV download, invoice ZIP. Columns come from RBAC module `payment-ledger`.",
+                "files": [
+                  "karyalay/components/templates/payment-ledger/index.tsx",
+                  "karyalay/utils/payment-ledger.ts",
+                  "karyalay/constants/paymentLedger.ts",
+                  "karyalay/components/organisms/PaymentLedger/",
+                  "karyalay/store/payment-ledger-store.ts"
+                ],
+                "people": "akashtenguria-ai, nehaairiq, mridulshukla07, amishanegicodes"
+              }
+            },
+            {
+              "id": "aarakshan",
+              "label": "aarakshan",
+              "sub": "bookings · refunds · amendments",
+              "x": 560,
+              "y": 130,
+              "w": 290,
+              "info": {
+                "about": "Asks lenden to charge, refund and credit GST claims; after ticketing asks lenden to write the PNR on the booking line; after an SSR asks lenden to point the charge at the amendment id. Also answers lenden's ticket-facts question (`/internal/orders/statement`).",
+                "files": [
+                  "aarakshan/cmd/services/lenden/client.go",
+                  "aarakshan/cmd/services/order/handler.go:3458",
+                  "aarakshan/cmd/services/ssr/confirm.go:283",
+                  "aarakshan/cmd/services/order/registry.go:79"
+                ],
+                "people": "nehaairiq, ashugupta-cto, amishanegicodes, vedant-tech"
+              }
+            },
+            {
+              "id": "lenden",
+              "label": "lenden",
+              "sub": "writer · reader · backfill",
+              "kind": "core",
+              "x": 560,
+              "y": 400,
+              "w": 300,
+              "info": {
+                "about": "Every rule on this page. The `ledger` package writes lines (`Writer.WriteInTx`) and serves the statement (`Service.Statement`). Payment, deposit, top-up and credit code call the writer inside their own transactions.",
+                "files": [
+                  "lenden/cmd/services/ledger/",
+                  "lenden/cmd/services/paymentmode/loan/loan.go",
+                  "lenden/cmd/services/payment/service.go",
+                  "lenden/cmd/services/deposit/repository.go",
+                  "lenden/cmd/db/sql/queries/ledger.sql"
+                ],
+                "people": "nehaairiq, amishanegicodes, ashugupta-cto"
+              }
+            },
+            {
+              "id": "db",
+              "label": "Postgres",
+              "sub": "ledger_entries · account · payment_transactions",
+              "x": 560,
+              "y": 590,
+              "w": 330,
+              "info": {
+                "about": "`ledger_entries` (the lines), `account` (the balance), `payment_transactions` (one row per payment), `deposit_requests`, `credit_cycle_statements` (bills).",
+                "files": [
+                  "lenden/cmd/db/sql/schema.sql:430"
+                ]
+              }
+            },
+            {
+              "id": "gateway",
+              "label": "Gateways · ICICI",
+              "sub": "webhooks",
+              "x": 880,
+              "y": 260,
+              "info": {
+                "about": "Cashfree, PhonePe, Pine Labs, Razorpay settle top-ups; ICICI e-collection credits bank transfers. Each settlement writes a TOPUP or DEPOSIT line, keyed on its payment transaction.",
+                "files": [
+                  "lenden/cmd/services/payment/topup.go:68",
+                  "lenden/cmd/services/payment/topup_deposit.go:203",
+                  "lenden/cmd/services/payment/service.go:722"
+                ]
+              }
+            },
+            {
+              "id": "credit",
+              "label": "credit (in lenden)",
+              "sub": "bills",
+              "x": 880,
+              "y": 500,
+              "info": {
+                "about": "A hook on the writer: every new DEPOSIT or TOPUP line pays open bills, oldest first; a RECALL undoes parts on bills still open. Also reads lines for a cycle's details. See the Credit page.",
+                "files": [
+                  "lenden/cmd/services/credit/statement_apply_tx.go:17",
+                  "lenden/cmd/services/credit/statement_apply.go:26",
+                  "lenden/cmd/app/modules/handlers.go:105"
+                ]
+              }
+            }
+          ],
+          "edges": [
+            {
+              "from": "agent",
+              "to": "gaganyan",
+              "label": "uses"
+            },
+            {
+              "from": "gaganyan",
+              "to": "karyalay",
+              "label": "sidebar link"
+            },
+            {
+              "from": "staff",
+              "to": "karyalay",
+              "label": "uses"
+            },
+            {
+              "from": "karyalay",
+              "to": "lenden",
+              "label": "read statement",
+              "routes": [
+                "POST /ledger",
+                "GET /ledger/agents",
+                "GET /balance?medium=ACCOUNT (Available card)",
+                "POST /deposit-request/... (approve, recall, reject)",
+                "POST /adjust, POST /charge/staff"
+              ]
+            },
+            {
+              "from": "aarakshan",
+              "to": "lenden",
+              "label": "pay · refund · describe",
+              "dx": 110,
+              "routes": [
+                "POST /internal/payment/split",
+                "POST /internal/charge",
+                "POST /internal/charge/lookup",
+                "POST /internal/refund",
+                "POST /internal/gst-claim/credit",
+                "POST /internal/ledger/booking-particulars",
+                "POST /internal/ledger/stamp-reference"
+              ]
+            },
+            {
+              "from": "lenden",
+              "to": "aarakshan",
+              "label": "ticket facts",
+              "dx": -75,
+              "routes": [
+                "POST /internal/orders/statement (read before the money transaction opens)"
+              ]
+            },
+            {
+              "from": "gateway",
+              "to": "lenden",
+              "label": "settle",
+              "routes": [
+                "gateway webhooks / status polls",
+                "ICICI e-collection"
+              ]
+            },
+            {
+              "from": "lenden",
+              "to": "db",
+              "label": "one transaction",
+              "routes": [
+                "INSERT ledger_entries … ON CONFLICT (source_key) DO NOTHING"
+              ]
+            },
+            {
+              "from": "lenden",
+              "to": "credit",
+              "label": "after write",
+              "routes": [
+                "Writer.AfterWrite(creditService.ApplyLedgerEntry)"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "write",
+      "title": "How a line is written",
+      "blocks": [
+        {
+          "type": "formula",
+          "lines": [
+            "amount         = +paisa for money in, −paisa for money out   (0 only on OPENING)",
+            "balance_after  = −account.outstanding, read right after the move   (negative = owes)",
+            "previous line's balance_after + this amount = this balance_after"
+          ],
+          "src": "lenden `cmd/services/ledger/types.go:60-112`, `cmd/db/sql/schema.sql:434-438`"
+        },
+        {
+          "type": "flow",
+          "title": "Pick a scenario, then press Play or step with ◀ ▶ (arrow keys work too). Click any step.",
+          "caption": "Everything inside lenden's box for one scenario runs in one Postgres transaction with the account row locked (`SELECT … FOR UPDATE`).",
+          "lanes": [
+            {
+              "id": "ag",
+              "label": "Agent / staff"
+            },
+            {
+              "id": "ar",
+              "label": "aarakshan"
+            },
+            {
+              "id": "le",
+              "label": "lenden"
+            },
+            {
+              "id": "db",
+              "label": "Postgres"
+            }
+          ],
+          "scenarios": [
+            {
+              "name": "Booking paid from the account",
+              "ok": true,
+              "state": {
+                "before": {
+                  "Balance": "−₹40,000",
+                  "Fare": "₹12,500"
+                },
+                "after": {
+                  "Balance": "−₹52,500",
+                  "Line": "BOOKING −₹12,500"
+                }
+              },
+              "outcome": "One BOOKING line, −₹12,500, balance −₹52,500. It names the booking id. The PNR is added to the sentence a few seconds later.",
+              "steps": [
+                {
+                  "from": "ag",
+                  "to": "ar",
+                  "label": "Pay for the held booking",
+                  "note": "The agent confirms in gaganyan."
+                },
+                {
+                  "from": "ar",
+                  "to": "le",
+                  "label": "POST /internal/payment/split",
+                  "note": "Split payment: one leg per medium. An ACCOUNT leg debits the agent's account.",
+                  "code": "lenden `payment/service.go:1336`"
+                },
+                {
+                  "from": "le",
+                  "to": "ar",
+                  "label": "POST /internal/orders/statement",
+                  "note": "Read passengers, route, date and flight **before** the transaction opens: no HTTP call is allowed inside it. The PNR usually does not exist yet.",
+                  "code": "lenden `payment/service.go:1325`; `payment/booking_particulars.go:17`"
+                },
+                {
+                  "from": "ar",
+                  "to": "le",
+                  "label": "Ticket facts",
+                  "reply": true,
+                  "note": "Lakshay Pandit, DEL-BOM, 17 Sep 2026, 6E 5038"
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "Lock account, debit ₹12,500",
+                  "note": "`DebitLoanInTx`: outstanding 40,00,000 → 52,50,000 paisa. Refused if over available, locked or blocked (see the Credit page).",
+                  "code": "lenden `payment/service.go:1354`"
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "INSERT payment_transactions (PAY)",
+                  "code": "lenden `payment/service.go:1405`"
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "INSERT ledger line",
+                  "note": "type BOOKING (BNPL if on a plan), amount −1250000, balance_after −5250000, refid = booking id, source key `txn:{payment id}`, particulars “Lakshay Pandit, DEL-BOM, 17 Sep 2026, 6E 5038”.",
+                  "code": "lenden `payment/service.go:2482` (`recordCreditDebit`)"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "COMMIT",
+                  "note": "Money, payment row and ledger line land together or not at all."
+                },
+                {
+                  "from": "ar",
+                  "to": "le",
+                  "label": "POST /internal/ledger/booking-particulars",
+                  "note": "After the airline issues the ticket. lenden reads the order again and rewrites BOOKING/BNPL lines that have no `PNR ` yet.",
+                  "code": "aarakshan `order/handler.go:3458`; lenden `ledger.sql:197`"
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "UPDATE particulars",
+                  "note": "Now “Lakshay Pandit, DEL-BOM, 17 Sep 2026, 6E 5038, PNR G96YJZ”. Amount and balance untouched.",
+                  "result": "pass"
+                }
+              ]
+            },
+            {
+              "name": "Amendment charge retried",
+              "ok": true,
+              "state": {
+                "before": {
+                  "Balance": "−₹52,500",
+                  "First charge": "₹1,500 for AMD123 (already taken)"
+                },
+                "after": {
+                  "Balance": "−₹52,500",
+                  "New lines": "0"
+                }
+              },
+              "outcome": "The retry returns the first charge's result. No money moves and no line is added: the source key was already taken.",
+              "steps": [
+                {
+                  "from": "ar",
+                  "to": "le",
+                  "label": "POST /internal/charge",
+                  "note": "type AMENDMENT, refid AMD123, amount ₹1,500, sent again after a timeout.",
+                  "code": "aarakshan `amendment/process.go:476`"
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "Claim the key first",
+                  "note": "INSERT the line with key `charge:AMD123` and balance 0 **before** any debit. The unique index makes a second caller wait, then get no row.",
+                  "code": "lenden `paymentmode/loan/loan.go:141-169`"
+                },
+                {
+                  "from": "db",
+                  "to": "le",
+                  "label": "No row: key exists",
+                  "reply": true
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "Read the first line",
+                  "note": "Its amount is −₹1,500, the same as asked.",
+                  "code": "lenden `loan.go:158`"
+                },
+                {
+                  "from": "le",
+                  "to": "ar",
+                  "label": "SUCCESS (first result)",
+                  "reply": true,
+                  "note": "“Loan payment already processed”, with the balance the first charge left.",
+                  "code": "lenden `loan.go:96` (`payResultFromLedger`)",
+                  "result": "pass"
+                }
+              ]
+            },
+            {
+              "name": "Same key, different amount",
+              "ok": false,
+              "state": {
+                "before": {
+                  "First charge": "₹1,500 for AMD123"
+                },
+                "after": {
+                  "Result": "4102 refused",
+                  "New lines": "0"
+                }
+              },
+              "outcome": "Refused with 4102 InvalidAmount, “charge key already recorded 1500.00; refusing 1800.00”. The transaction rolls back.",
+              "steps": [
+                {
+                  "from": "ar",
+                  "to": "le",
+                  "label": "POST /internal/charge",
+                  "note": "Same key AMD123, amount ₹1,800."
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "Claim key → no row",
+                  "code": "lenden `loan.go:153`"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Compare amounts",
+                  "note": "Recorded 1,50,000 paisa ≠ asked 1,80,000.",
+                  "code": "lenden `loan.go:84` (`refuseRepeatedChargeAmount`)",
+                  "result": "fail"
+                },
+                {
+                  "from": "le",
+                  "to": "ar",
+                  "label": "4102 InvalidAmount",
+                  "reply": true,
+                  "result": "fail"
+                }
+              ]
+            },
+            {
+              "name": "Refund on cancellation",
+              "ok": true,
+              "state": {
+                "before": {
+                  "Balance": "−₹54,000",
+                  "Refund": "₹10,200"
+                },
+                "after": {
+                  "Balance": "−₹43,800",
+                  "Bills": "unchanged"
+                }
+              },
+              "outcome": "One REFUND line, +₹10,200, naming the amendment id; the sentence carries the booking id. Bills are not paid by refunds.",
+              "steps": [
+                {
+                  "from": "ag",
+                  "to": "ar",
+                  "label": "Cancel the ticket",
+                  "note": "aarakshan raises cancellation amendment AMD456 and works out the refund."
+                },
+                {
+                  "from": "ar",
+                  "to": "le",
+                  "label": "POST /internal/refund",
+                  "note": "userid, amount ₹10,200, bookingid, refid AMD456, reason `cancellation`.",
+                  "code": "aarakshan `cancellation/commit.go:1311`"
+                },
+                {
+                  "from": "le",
+                  "to": "ar",
+                  "label": "Ticket facts (outside the transaction)",
+                  "code": "lenden `payment/booking_particulars.go:32`"
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "Key `refund:AMD456:cancellation` free?",
+                  "note": "Already there with the same user and amount: return success, credit nothing. Different user or amount: 4000 InvalidRequest.",
+                  "code": "lenden `payment/service.go:602`, `:655` (`sameRefund`)"
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "Credit, payment row, REFUND line",
+                  "note": "amount +1020000, refid AMD456, “Cancellation, Lakshay Pandit, DEL-BOM, 17 Sep 2026, PNR G96YJZ, booking AIOR…”.",
+                  "code": "lenden `payment/service.go:610-641`"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "After-write hook skips it",
+                  "note": "Only DEPOSIT and TOPUP pay bills; a refund lowers what is owed through the balance.",
+                  "code": "lenden `credit/statement_apply_tx.go:23`",
+                  "result": "pass"
+                }
+              ]
+            },
+            {
+              "name": "Cash deposit approved (with fee)",
+              "ok": true,
+              "state": {
+                "before": {
+                  "Balance": "−₹43,800",
+                  "Handed over": "₹50,000 cash",
+                  "Fee": "₹100 + GST ₹18"
+                },
+                "after": {
+                  "Balance": "+₹6,082",
+                  "Line": "DEPOSIT +₹49,882"
+                }
+              },
+              "outcome": "One DEPOSIT line of ₹49,882 (the cash minus fee and GST). The sentence keeps the bank line and adds “Amount ₹50,000.00, AIRIQ fee ₹100.00, GST ₹18.00, credited ₹49,882.00”. Open bills are paid in the same transaction; an incentive and TDS may follow.",
+              "steps": [
+                {
+                  "from": "ag",
+                  "to": "le",
+                  "label": "Raise a cash deposit request",
+                  "note": "The fee comes from the cash slab table (one table for all agents, ₹1 to ₹1,99,999); GST is 18% of the fee.",
+                  "code": "lenden `deposit/cash_slabs.go:26`, `:99`"
+                },
+                {
+                  "from": "ag",
+                  "to": "le",
+                  "label": "Finance approves",
+                  "note": "Staff approve in karyalay Deposit Management."
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "credited = amount − fee − GST",
+                  "note": "50,00,000 − 10,000 − 1,800 = 49,88,200 paisa. A fee larger than the deposit is refused (4102).",
+                  "code": "lenden `deposit/cash_slabs.go:247` (`cashCreditedPaisa`)"
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "ADD_BALANCE payment, credit, DEPOSIT line",
+                  "note": "refid = the request number (305), shown as AIDP000305. Key `txn:{payment id}`.",
+                  "code": "lenden `deposit/repository.go:366-393`, `:730`"
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "Hook: pay open bills",
+                  "note": "The new line pays closed bills oldest first; what is left is advance.",
+                  "code": "lenden `credit/statement_apply_tx.go:17`"
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "Incentive + TDS lines",
+                  "note": "If the agent earns one: DEPOSIT_INCENTIVE (credit) and TDS (debit), keys `deposit-incentive:{key}:incentive` and `:tds`. The statement shows them as one row.",
+                  "code": "lenden `deposit/incentive.go:561`",
+                  "result": "pass"
+                }
+              ]
+            },
+            {
+              "name": "The line cannot be written",
+              "ok": false,
+              "state": {
+                "before": {
+                  "Balance": "−₹40,000",
+                  "Fare": "₹12,500"
+                },
+                "after": {
+                  "Balance": "−₹40,000",
+                  "Payment": "failed, retryable"
+                }
+              },
+              "outcome": "The whole payment rolls back. The statement wins over the payment: a gap in the running balance could never be repaired.",
+              "steps": [
+                {
+                  "from": "ar",
+                  "to": "le",
+                  "label": "POST /internal/payment/split"
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "Debit + payment row"
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "INSERT ledger line fails",
+                  "note": "e.g. an empty userid, a zero amount on a non-OPENING line, or a database error.",
+                  "code": "lenden `ledger/writer.go:209` (`toInsertParams`)",
+                  "result": "fail"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "ROLLBACK",
+                  "note": "Debit and payment row are undone with it.",
+                  "code": "lenden `ledger/writer.go:15-19`"
+                },
+                {
+                  "from": "le",
+                  "to": "ar",
+                  "label": "Error: payment failed",
+                  "reply": true,
+                  "result": "fail"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "h3",
+          "text": "The rules"
+        },
+        {
+          "type": "olist",
+          "items": [
+            "**One line per money movement, in the same transaction.** Every writer calls `Writer.WriteInTx` with its own transaction. `ledger/writer.go:120`",
+            "**Every writer sets a [[source key]]**, and `INSERT … ON CONFLICT (source_key) DO NOTHING` makes a repeat add nothing. Keys: `charge:{chargekey or refid}` (booking and amendment charges), `staffcharge:{key}`, `adjust:{key}`, `gst-claim:{key}`, `refund:{id}:{reason}`, `deposit-incentive:{key}:{part}`, `txn:{payment id}` (everything else). `ledger/writer.go:43-113`",
+            "**Charges claim the key before they debit.** The line is inserted with balance 0, the money moves, then `SetLedgerChargeResult` fills the balance and payment id. Debiting first would let two racing calls both take money. `ledger.sql:6-26`; `loan.go:141`",
+            "**A repeated key with the same amount is a success that moves nothing; a different amount is refused** (4102 for charges, 4000 for refunds). `loan.go:84`; `payment/service.go:655`",
+            "**An amendment charge and a staff charge must have a key** or they are refused (4001 FieldRequired). `loan.go:249`",
+            "**Each line names one document ([[refid]]).** An amendment id if there is one, otherwise the booking id; a deposit-type line names the deposit request number. `ledger/types.go:161`",
+            "**Ticket facts are read before the transaction opens**, never inside it. If aarakshan cannot answer, the line falls back to “Booking {id}” (split payment) or stays blank (charge path), and is filled later. `payment/service.go:1323`",
+            "**Over-limit debits are marked.** A BNPL cancellation, staff charge, recall, GST recovery or cheque rejection that went past available stores `metadata.overlimit` and `overlimitby`; finance's report reads the latest. `ledger/overlimit.go:9`; `ledger.sql:288`"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "types",
+      "title": "Line types",
+      "blocks": [
+        {
+          "type": "table",
+          "columns": [
+            "Type",
+            "Sign",
+            "Written by",
+            "refid",
+            "Particulars (example)"
+          ],
+          "rows": [
+            [
+              "`BOOKING`",
+              "−",
+              "Booking payment (`/internal/payment/split`, `/internal/charge`)",
+              "booking id",
+              "Lakshay Pandit, DEL-BOM, 17 Sep 2026, 6E 5038, PNR G96YJZ"
+            ],
+            [
+              "`BNPL`",
+              "−",
+              "A [[BNPL]] part payment; stores `metadata.bnpl_remaining`",
+              "booking id",
+              "same as BOOKING"
+            ],
+            [
+              "`BNPL_CANCEL`",
+              "−",
+              "Cancellation fee on an overdue plan (may go past the limit)",
+              "booking id",
+              "Cancelled, Lakshay Pandit, DEL-BOM, 17 Sep 2026, PNR G96YJZ"
+            ],
+            [
+              "`AMENDMENT`",
+              "−",
+              "Amendment or SSR charge from aarakshan",
+              "amendment id (an SSR charge starts as the booking id, then is stamped)",
+              "…, PNR G96YJZ, booking AIOR… (SSR: aarakshan's own sentence)"
+            ],
+            [
+              "`REFUND`",
+              "+",
+              "`/internal/refund` (cancellation, abort, ssr, reissue, segment, amendment)",
+              "amendment id, or booking id for an abort",
+              "Cancellation, Lakshay Pandit, DEL-BOM, 17 Sep 2026, PNR G96YJZ, booking AIOR…"
+            ],
+            [
+              "`DEPOSIT`",
+              "+",
+              "Staff approve a deposit; ICICI e-collection",
+              "deposit request (AIDP…)",
+              "NEFT received, UTR 0705202652, Axis Bank"
+            ],
+            [
+              "`TOPUP`",
+              "+",
+              "Gateway top-up settles",
+              "deposit request (AITU…)",
+              "Wallet top-up by UPI. Amount ₹10,000.00, AIRIQ fee ₹…, GST ₹…, paid ₹…"
+            ],
+            [
+              "`DEPOSIT_INCENTIVE`",
+              "+ / −",
+              "Incentive on a deposit or top-up; its reversal on recall",
+              "deposit or incentive request (AIIN…)",
+              "Incentive 0.75% on deposit of ₹300000.00, TDS 2% on the incentive"
+            ],
+            [
+              "`TDS`",
+              "− / +",
+              "TDS on that incentive; returned on recall",
+              "same as the incentive",
+              "Shown inside the incentive's row"
+            ],
+            [
+              "`RECALL`",
+              "−",
+              "Staff recall an approved deposit (may go past the limit)",
+              "deposit request",
+              "Amount taken back: {remark}"
+            ],
+            [
+              "`CHEQUE_REJECTION`",
+              "−",
+              "Finance charges for a bounced cheque (new, 4 Dec)",
+              "deposit request",
+              "Cheque rejection charge, cheque 123456, {reason}"
+            ],
+            [
+              "`STAFF_CHARGE`",
+              "−",
+              "`POST /charge/staff`",
+              "booking id if given",
+              "Charged by AirIQ: {reason}"
+            ],
+            [
+              "`ADJUSTMENT`",
+              "+",
+              "`POST /adjust` (finance credit); also any unknown transaction type",
+              "as sent",
+              "Credit from AirIQ: {reason}"
+            ],
+            [
+              "`GST_CLAIM`",
+              "+",
+              "aarakshan, after finance approves a GST claim",
+              "as sent",
+              "GST on commission refund, Invoice: …"
+            ],
+            [
+              "`GST_RECOVERY`",
+              "−",
+              "GST on commission taken back for a month that netted negative",
+              "as sent",
+              "GST on commission recovered, Invoice: …"
+            ],
+            [
+              "`OPENING`",
+              "0",
+              "Migration seeds only (Aug and Oct 2026). Statement pages synthesize their own.",
+              "none",
+              "Opening Balance"
+            ],
+            [
+              "`COMMISSION`, `REVERSAL`",
+              "",
+              "Mapped in code, but no writer on staging sends them",
+              "",
+              ""
+            ]
+          ],
+          "src": "lenden `ledger/types.go:12-41`, `:117`; `ledger/particulars.go`; `paymentmode/loan/loan.go:278-320`"
+        }
+      ]
+    },
+    {
+      "id": "sentence",
+      "title": "The sentence and the document can change; the money cannot",
+      "blocks": [
+        {
+          "type": "p",
+          "text": "A booking is paid before the airline issues the ticket, so the [[PNR]] is not known when the line is written. lenden writes what it knows and fills in the rest once. The [[backfill]] can later rewrite any sentence to the current wording. Nothing ever updates `amount` or `balance_after`."
+        },
+        {
+          "type": "stateMachine",
+          "start": "NONE",
+          "title": "A BOOKING or BNPL line's sentence. Click the buttons to move it along.",
+          "states": [
+            {
+              "id": "NONE",
+              "label": "Not written",
+              "desc": "The payment has not happened yet."
+            },
+            {
+              "id": "BLANK",
+              "label": "Blank",
+              "desc": "`particulars = ''`. Happens on the `/internal/charge` path when aarakshan's order could not be read."
+            },
+            {
+              "id": "IDS",
+              "label": "Booking {id}",
+              "desc": "Fallback on the split-payment path when the order could not be read."
+            },
+            {
+              "id": "PARTIAL",
+              "label": "Route, no PNR",
+              "desc": "“Lakshay Pandit, DEL-BOM, 17 Sep 2026, 6E 5038”. The usual state right after payment."
+            },
+            {
+              "id": "TICKET",
+              "label": "Ticket sentence",
+              "desc": "Contains `PNR ` (or `confirmation ` for a hotel). Live writers never touch it again."
+            },
+            {
+              "id": "REWRITTEN",
+              "label": "Rewritten by backfill",
+              "desc": "The first rewrite keeps the old text once in `metadata.particulars_before`."
+            }
+          ],
+          "transitions": [
+            {
+              "from": "NONE",
+              "to": "PARTIAL",
+              "action": "Pay (order readable)",
+              "actor": "aarakshan → lenden",
+              "desc": "`bookingSentence` → `BookingLinePartial`"
+            },
+            {
+              "from": "NONE",
+              "to": "IDS",
+              "action": "Pay by split (order unreadable)",
+              "actor": "aarakshan → lenden",
+              "desc": "`payment/service.go:1326`"
+            },
+            {
+              "from": "NONE",
+              "to": "BLANK",
+              "action": "Pay by /internal/charge (order unreadable)",
+              "actor": "aarakshan → lenden",
+              "desc": "`creditDebitParticulars` returns the empty sentence"
+            },
+            {
+              "from": "NONE",
+              "to": "TICKET",
+              "action": "Pay after the PNR exists",
+              "actor": "aarakshan → lenden",
+              "desc": "e.g. a BNPL part payment"
+            },
+            {
+              "from": "PARTIAL",
+              "to": "TICKET",
+              "action": "Ticket issued",
+              "actor": "aarakshan",
+              "desc": "`POST /internal/ledger/booking-particulars` → `FillBookingParticulars`"
+            },
+            {
+              "from": "IDS",
+              "to": "TICKET",
+              "action": "Ticket issued",
+              "actor": "aarakshan",
+              "desc": "Same call; the SQL replaces any text without `PNR `"
+            },
+            {
+              "from": "BLANK",
+              "to": "TICKET",
+              "action": "Ticket issued",
+              "actor": "aarakshan",
+              "desc": "Same call"
+            },
+            {
+              "from": "TICKET",
+              "to": "REWRITTEN",
+              "action": "Backfill with apply=true",
+              "actor": "tech (role T)",
+              "desc": "Only if the new sentence differs; a row it cannot read facts for is left"
+            },
+            {
+              "from": "REWRITTEN",
+              "to": "REWRITTEN",
+              "action": "Backfill again",
+              "actor": "tech (role T)",
+              "desc": "`particulars_before` is not overwritten"
+            }
+          ],
+          "src": "lenden `payment/booking_particulars.go`; `ledger.sql:194-201`, `:183-192`; `ledger/walk.go:48`"
+        },
+        {
+          "type": "h3",
+          "text": "The other change: SSR charges get their amendment id later"
+        },
+        {
+          "type": "p",
+          "text": "aarakshan raises an [[SSR]] amendment only after the money is taken. So the AMENDMENT line is first written with the booking id as [[refid]]; then aarakshan calls `POST /internal/ledger/stamp-reference` with the charge key and the new amendment id, and lenden replaces `refid` on that line and its payment row. A failure here leaves a correct line that names the booking instead of the amendment.",
+          "src": "aarakshan `ssr/confirm.go:283`; lenden `payment/service.go:2431`, `ledger/writer.go:173`, `ledger.sql:227`"
+        },
+        {
+          "type": "h3",
+          "text": "Backfill rules"
+        },
+        {
+          "type": "olist",
+          "items": [
+            "Only [[role T|role T]] may start it or read its status; every other role gets Forbidden. `ledger/controller.go:108`",
+            "`apply: false` is a dry run that lists old and new sentences. Run it first.",
+            "It pages every row by id, 500 at a time, reads ticket facts from aarakshan and deposit facts from `deposit_requests`, and writes `particulars` only. `ledger/walk.go:48`",
+            "A row whose facts cannot be read is **left** as it is and listed. A second start while one runs is refused (4350). `ledger/backfill_job.go`",
+            "The call returns at once; the walk runs inside one lenden process, and its progress lives in that process's memory."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "read",
+      "title": "How the statement is read",
+      "blocks": [
+        {
+          "type": "formula",
+          "lines": [
+            "opening balance = first row's balance_after − first row's amount",
+            "              (no rows in the window → balance_after of the last line before date_from, else 0)",
+            "summary.credit  = Σ amount > 0 in the filter    summary.debit = Σ |amount < 0|    net = credit − debit"
+          ],
+          "src": "lenden `ledger/service.go:225` (`openingBalance`), `:130` (`summaryFromSums`)"
+        },
+        {
+          "type": "flow",
+          "title": "Reading a statement. Pick a scenario.",
+          "lanes": [
+            {
+              "id": "ui",
+              "label": "karyalay Payment Ledger"
+            },
+            {
+              "id": "le",
+              "label": "lenden /ledger"
+            },
+            {
+              "id": "db",
+              "label": "Postgres"
+            }
+          ],
+          "scenarios": [
+            {
+              "name": "Agent reads the last 7 days",
+              "ok": true,
+              "state": {
+                "before": {
+                  "Filter": "1–7 Dec, all types",
+                  "Page": "1 of 25 rows"
+                },
+                "after": {
+                  "Rows": "opening + up to 25 lines",
+                  "Cards": "Available, credits, debits, net"
+                }
+              },
+              "outcome": "The page opens on a synthesized opening line, then lines oldest first, each with the balance frozen when it was written.",
+              "steps": [
+                {
+                  "from": "ui",
+                  "to": "le",
+                  "label": "POST /ledger",
+                  "note": "No userid (an agent reads themselves), date_from/date_to, timezone from the browser (default Asia/Kolkata), page 1, page_size 25.",
+                  "code": "karyalay `utils/payment-ledger.ts:237`, `:342`"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Who may read?",
+                  "note": "Empty userid → the caller. Another agent's id needs data scope all.",
+                  "code": "lenden `ledger/controller.go:34`"
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "Count, list, sum",
+                  "note": "Same filter for all three. A TDS line whose incentive is in the window is not its own row.",
+                  "code": "lenden `ledger.sql:46`, `:93`, `:143`"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Opening line",
+                  "note": "balance_after − amount of the first row. Not stored, no id; skipped if the page starts on a stored OPENING row.",
+                  "code": "lenden `ledger/service.go:164`"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Merge TDS, add AIDP numbers",
+                  "note": "The incentive row gets the TDS amount in the debit column and its words appended; its balance is the later of the two lines. Deposit-type lines get AIDP/AITU/AIIN.",
+                  "code": "lenden `ledger/service.go:340`; `ledger/refno.go:53`"
+                },
+                {
+                  "from": "le",
+                  "to": "ui",
+                  "label": "Lines in rupees + summary",
+                  "reply": true
+                },
+                {
+                  "from": "ui",
+                  "to": "le",
+                  "label": "GET /balance?medium=ACCOUNT",
+                  "note": "The Available card is live, not the window: a past window must not move it.",
+                  "code": "karyalay `PaymentLedgerSummary.tsx:123`",
+                  "result": "pass"
+                }
+              ]
+            },
+            {
+              "name": "Agent asks for another agent",
+              "ok": false,
+              "state": {
+                "before": {
+                  "Caller": "agent A",
+                  "userid": "agent B"
+                },
+                "after": {
+                  "Result": "Forbidden"
+                }
+              },
+              "outcome": "Refused: “you can only read your own ledger”. An unknown role is treated as own-only.",
+              "steps": [
+                {
+                  "from": "ui",
+                  "to": "le",
+                  "label": "POST /ledger {userid: B}"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "guard.MayAccess(B)",
+                  "note": "Default is deny: a ledger is the full financial history of a business.",
+                  "code": "lenden `ledger/controller.go:44`",
+                  "result": "fail"
+                },
+                {
+                  "from": "le",
+                  "to": "ui",
+                  "label": "Forbidden",
+                  "reply": true,
+                  "result": "fail"
+                }
+              ]
+            },
+            {
+              "name": "Filtered to REFUND only",
+              "ok": true,
+              "state": {
+                "before": {
+                  "Filter": "entrytypes [REFUND]"
+                },
+                "after": {
+                  "Opening": "the real balance",
+                  "Running balance": "jumps between rows"
+                }
+              },
+              "outcome": "The opening line is still the real balance, not a sum of refunds. Each row's running balance includes the hidden lines, so consecutive rows do not add up.",
+              "steps": [
+                {
+                  "from": "ui",
+                  "to": "le",
+                  "label": "POST /ledger {entrytypes: [REFUND]}"
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "List REFUND rows only"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Opening from the first REFUND row",
+                  "note": "balance_after − amount is the true balance before that refund.",
+                  "code": "lenden `ledger/filter.go:59-68`",
+                  "result": "pass"
+                }
+              ]
+            },
+            {
+              "name": "A window with no lines",
+              "ok": true,
+              "state": {
+                "before": {
+                  "Filter": "a quiet Sunday"
+                },
+                "after": {
+                  "Rows": "one opening line",
+                  "Counts.total": "0"
+                }
+              },
+              "outcome": "One opening line with the balance carried in. With no date_from and no lines, the statement is empty instead.",
+              "steps": [
+                {
+                  "from": "ui",
+                  "to": "le",
+                  "label": "POST /ledger {date_from, date_to}"
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "List → 0 rows"
+                },
+                {
+                  "from": "le",
+                  "to": "db",
+                  "label": "GetOpeningBalanceBefore(date_from)",
+                  "note": "balance_after of the last line before the window, else 0.",
+                  "code": "lenden `ledger.sql:165`",
+                  "result": "pass"
+                }
+              ]
+            },
+            {
+              "name": "Bad date",
+              "ok": false,
+              "state": {
+                "before": {
+                  "date_from": "07-12-2026"
+                },
+                "after": {
+                  "Result": "400"
+                }
+              },
+              "outcome": "400 ValidationFailed with the reason. Dates must be RFC3339 or YYYY-MM-DD; a date-only date_to means the end of that day.",
+              "steps": [
+                {
+                  "from": "ui",
+                  "to": "le",
+                  "label": "POST /ledger"
+                },
+                {
+                  "from": "le",
+                  "to": "le",
+                  "label": "Parse dates in the timezone",
+                  "code": "lenden `ledger/service.go:63-70`; `ledger/controller.go:135`",
+                  "result": "fail"
+                },
+                {
+                  "from": "le",
+                  "to": "ui",
+                  "label": "400 ValidationFailed",
+                  "reply": true,
+                  "result": "fail"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "olist",
+          "items": [
+            "**Oldest first**, ordered by `created_at, id`. Page size 25 by default, 200 at most. `ledger/service.go:19-22`",
+            "**Money is returned in rupees**; the database holds [[paisa]]. Exactly one of debit or credit is set, except on the opening line (both 0) and an incentive row (credit plus its TDS as debit). `contracts/output/ledger.go:5-34`",
+            "**`counts.total` counts stored lines only**, so a page can list one more row than it counts (the opening line). `contracts/output/ledger.go:55`",
+            "**Filters:** entry types, directions (`debit` = amount < 0, `credit` = amount > 0), date range, refids (a booking id and its amendment ids show every line of a booking; `AIDP000305` is accepted). `contracts/output/ledger.go:67-77`",
+            "**Columns are trimmed per role** by lenden's RBAC transformer (module `payment-ledger`), which also returns the allowed columns as `metadata`. `cmd/app/app.go:243`",
+            "**CSV download** walks every page at 200 rows, keeps the first opening line only, and stops after 500 pages. karyalay `utils/payment-ledger.ts:274`"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "play",
+      "title": "Try it",
+      "blocks": [
+        {
+          "type": "p",
+          "text": "A small passbook that follows lenden's rules. Make movements on the left; the stored rows (as Postgres holds them, in paisa) and the statement (as `POST /ledger` returns it, in rupees) update together. Retry a charge to see the source key at work; filter or page the statement to see the opening line."
+        },
+        {
+          "type": "widget",
+          "name": "ledgerPassbook",
+          "src": "Mirrors lenden `ledger/writer.go` (keys), `paymentmode/loan/loan.go` (claim key, repeat amount), `payment/service.go` (`sameRefund`), `deposit/cash_slabs.go` (`cashCreditedPaisa`), `ledger/service.go` (`openingBalance`, `applyIncentiveTDS`), `ledger.sql` (TDS hidden row, sums)"
+        },
+        {
+          "type": "list",
+          "items": [
+            "The incentive and TDS rates are examples; the real ones come from the incentive rules in lenden's deposit service.",
+            "The limit, lock and block checks are left out; the Credit page's playground covers them."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "data",
+      "title": "Data",
+      "blocks": [
+        {
+          "type": "callout",
+          "title": "Units and signs.",
+          "text": "The database stores **[[paisa]]**. `amount` < 0 is money out, > 0 money in. `balance_after` < 0 means the agent owes. `account.outstanding` has the **opposite** sign (> 0 owes). `POST /ledger` returns **rupees**; `POST /payments` returns **paisa**."
+        },
+        {
+          "type": "table",
+          "columns": [
+            "Column of `ledger_entries`",
+            "What it holds"
+          ],
+          "rows": [
+            [
+              "`id`",
+              "Write order. Within one agent, a higher id was written later under the account lock."
+            ],
+            [
+              "`userid`",
+              "The agent whose money moved (AQAG… since migration 066)."
+            ],
+            [
+              "`entry_type`",
+              "One of the types above. Allowed values are checked in Go, not by a database CHECK."
+            ],
+            [
+              "`amount`",
+              "Signed change in paisa. 0 only on OPENING."
+            ],
+            [
+              "`balance_after`",
+              "Running balance in paisa after this line. Frozen."
+            ],
+            [
+              "`refid`",
+              "The one document: booking id, amendment id, or deposit request number."
+            ],
+            [
+              "`payment_transaction_id`",
+              "The `payment_transactions` row, when there is one. Indexed (migration 076)."
+            ],
+            [
+              "`source_key`",
+              "Unique when set. The idempotency key."
+            ],
+            [
+              "`particulars`",
+              "The sentence. Filled or rewritten later (see above)."
+            ],
+            [
+              "`metadata`",
+              "JSON: `bnpl_remaining` (paisa still owed on a BNPL plan; absent off-plan, 0 = cleared), `overlimit`, `overlimitby`, `staffuserid`, `reason`, `particulars_before`, `former_ledger_type`."
+            ],
+            [
+              "`created_at`",
+              "`NOW()` at insert, which in Postgres is the transaction's start time. Lines written in one transaction share it."
+            ]
+          ],
+          "src": "lenden `cmd/db/sql/schema.sql:430-468`"
+        },
+        {
+          "type": "table",
+          "columns": [
+            "Other tables",
+            "Why they matter here"
+          ],
+          "rows": [
+            [
+              "`account`",
+              "The balance the line was written from: `balance_after = −outstanding`."
+            ],
+            [
+              "`payment_transactions`",
+              "One row per payment; the line's `txn:{id}` key and `payment_transaction_id` point at it. Can hold FAILED rows that have no line."
+            ],
+            [
+              "`deposit_requests`",
+              "Source of deposit sentences (bank, UTR, method), the cash fee (`metadata.airiq_fee`, `payment_gst`), and AIDP/AITU/AIIN numbers."
+            ],
+            [
+              "`credit_cycle_statements`",
+              "Bills. `applied` lists which ledger line ids paid how much."
+            ],
+            [
+              "`cashdepositfeeslabs`",
+              "The cash fee table, in paisa, before GST."
+            ],
+            [
+              "`userwallet`",
+              "Old wallet. No longer written."
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "apis",
+      "title": "APIs, jobs, emails",
+      "blocks": [
+        {
+          "type": "table",
+          "columns": [
+            "Route (lenden)",
+            "Who calls it",
+            "What it does to the ledger"
+          ],
+          "rows": [
+            [
+              "`POST /ledger`",
+              "karyalay (agents, staff)",
+              "Reads one agent's statement"
+            ],
+            [
+              "`GET /ledger/agents`",
+              "karyalay staff (data scope all)",
+              "Every userid with at least one line"
+            ],
+            [
+              "`POST /ledger/particulars-backfill`, `GET` same path",
+              "Tech (role T) only",
+              "Start the sentence rewrite / read its progress"
+            ],
+            [
+              "`POST /internal/payment/split`, `POST /payment`",
+              "aarakshan / agent",
+              "BOOKING or BNPL line per account leg"
+            ],
+            [
+              "`POST /internal/charge`",
+              "aarakshan",
+              "AMENDMENT, BNPL_CANCEL, GST_RECOVERY, or BOOKING line"
+            ],
+            [
+              "`POST /internal/charge/lookup`",
+              "aarakshan",
+              "Reads a charge line by key; moves nothing"
+            ],
+            [
+              "`POST /internal/refund`",
+              "aarakshan",
+              "REFUND line"
+            ],
+            [
+              "`POST /internal/gst-claim/credit`",
+              "aarakshan",
+              "GST_CLAIM line"
+            ],
+            [
+              "`POST /internal/ledger/booking-particulars`",
+              "aarakshan, after ticketing",
+              "Writes the PNR into BOOKING/BNPL sentences"
+            ],
+            [
+              "`POST /internal/ledger/stamp-reference`",
+              "aarakshan, after an SSR",
+              "Replaces the booking id with the amendment id"
+            ],
+            [
+              "`POST /adjust`",
+              "Finance",
+              "ADJUSTMENT line"
+            ],
+            [
+              "`POST /charge/staff`",
+              "Staff",
+              "STAFF_CHARGE line"
+            ],
+            [
+              "Deposit approve / recall / reject cheque (`/deposit-request/...`)",
+              "Finance",
+              "DEPOSIT (+ incentive, TDS), RECALL (+ reversals), CHEQUE_REJECTION"
+            ],
+            [
+              "Gateway settlement, ICICI e-collection",
+              "Webhooks, pending-top-up sweeper",
+              "TOPUP / DEPOSIT (+ incentive, TDS)"
+            ]
+          ],
+          "src": "lenden `ledger/registry.go`; `payment/registry.go`; aarakshan `services/lenden/client.go`"
+        },
+        {
+          "type": "p",
+          "text": "**Jobs:** none of the ledger's own. The particulars backfill is started by hand. A top-up settled by the pending-top-up sweeper writes its line the same way a webhook would. **Emails:** the ledger sends none."
+        }
+      ]
+    },
+    {
+      "id": "gotchas",
+      "title": "Gotchas",
+      "blocks": [
+        {
+          "type": "gotchas",
+          "items": [
+            {
+              "kind": "docs",
+              "title": "“Never recomputed” is not quite true.",
+              "text": "Migration 021 and `ledger.Entry` say particulars are a snapshot that is never recomputed. Since Nov 2026 a booking line's sentence is filled once the PNR exists, and the backfill rewrites any sentence. Amounts and balances really are never recomputed.",
+              "src": "lenden `migrations/000021_ledger_entries.up.sql:10`, `ledger/types.go:76`; `ledger.sql:194`"
+            },
+            {
+              "kind": "docs",
+              "title": "The API docs list 8 entry types; there are 18.",
+              "text": "`LedgerBody.EntryTypes` documents BOOKING … ADJUSTMENT only. BNPL, BNPL_CANCEL, RECALL, STAFF_CHARGE, DEPOSIT_INCENTIVE, TDS, GST_CLAIM, GST_RECOVERY, CHEQUE_REJECTION and OPENING are also stored and filterable.",
+              "src": "lenden `contracts/output/ledger.go:69`; `ledger/types.go:12-41`"
+            },
+            {
+              "kind": "docs",
+              "title": "/ledger/agents is not “admin-only of the given type”.",
+              "text": "Its description still mentions a type parameter (the old WALLET/CREDIT ledger). There is no type; any caller with data scope all may list.",
+              "src": "lenden `ledger/registry.go:27`, `ledger/controller.go:63`"
+            },
+            {
+              "title": "Running the backfill now would strip the fee breakdown.",
+              "text": "Read from the code, not run: since 3–4 Dec a cash DEPOSIT line ends “. Amount …, AIRIQ fee …, GST …, credited …” and a TOPUP line “… paid …”. `RewriteParticulars` rebuilds a DEPOSIT with `DescribeDeposit` and a TOPUP with `DescribeGatewayTopup`, neither of which prints the fee. CHEQUE_REJECTION rows fall to the default and are left. Teach the backfill these sentences first, and always do a dry run.",
+              "src": "lenden `ledger/backfill.go:38-45`, `:181`; `ledger/particulars.go:228`, `:346`"
+            },
+            {
+              "title": "The backfill lives in one process's memory.",
+              "text": "Its running flag and progress are a Go struct inside one lenden process. A restart loses the status; with several lenden instances, “already running” and the status call only see the instance that answered (inferred).",
+              "src": "lenden `ledger/backfill_job.go`"
+            },
+            {
+              "title": "Three signs.",
+              "text": "`amount` < 0 is a debit; `balance_after` < 0 means owes; `account.outstanding` > 0 means owes. Most ledger bugs are a sign flip."
+            },
+            {
+              "title": "Paisa in the DB, rupees on /ledger, paisa on /payments.",
+              "text": "Two lenden listing APIs, two units."
+            },
+            {
+              "title": "Filter by type and the running balance jumps.",
+              "text": "Each row shows the balance after **all** lines, including hidden ones. The opening line is the real balance, not a sum of the filtered rows.",
+              "src": "lenden `ledger/filter.go:59`"
+            },
+            {
+              "title": "Every page has its own opening line.",
+              "text": "It has no id and is not in `counts.total`. The CSV export keeps only the first one.",
+              "src": "karyalay `utils/payment-ledger.ts:274`"
+            },
+            {
+              "title": "To see every line of a booking, filter by the booking id **and** its amendment ids.",
+              "text": "Amendment and refund lines name the amendment id; the booking id is only in their sentence. An SSR charge changes from the booking id to the amendment id when aarakshan stamps it."
+            },
+            {
+              "title": "Booking lines can sit without a PNR.",
+              "text": "If aarakshan's call to `/internal/ledger/booking-particulars` fails after ticketing, the line keeps the route-only sentence (or “Booking AIOR…”, or blank) until the next fill or a backfill.",
+              "src": "aarakshan `services/lenden/client.go:324`"
+            },
+            {
+              "title": "A recall takes back what was credited, not what was asked.",
+              "text": "For a cash deposit with a fee, the RECALL line is the credited amount (after fee and GST).",
+              "src": "lenden `deposit/repository.go:439` (`GetDepositApprovalCredit`)"
+            },
+            {
+              "title": "Only DEPOSIT and TOPUP lines pay bills.",
+              "text": "The write hook ignores refunds, incentives, adjustments and GST claims; a RECALL undoes parts on bills still open. See the Credit page.",
+              "src": "lenden `credit/statement_apply_tx.go:23`"
+            },
+            {
+              "title": "Agents read the ledger in karyalay, not gaganyan.",
+              "text": "gaganyan has no statement screen; the shared sidebar links to karyalay's Payment Ledger. A booking page in gaganyan shows its own timeline instead.",
+              "src": "sharedComponentsUI `src/constants.ts:1598`"
+            },
+            {
+              "title": "Dead and stale bits.",
+              "text": "`recordWalletDebit` is never called. A comment in `loan.go:151` and the error check “invalid ledger type” refer to `ledger_type`, dropped in October.",
+              "src": "lenden `payment/service.go:2516`; `paymentmode/loan/loan.go:151`; `ledger/controller.go:139`"
+            },
+            {
+              "title": "Older names.",
+              "text": "`credit_accounts` is now `account`, `reference_id` is now `refid`, and bills live in `credit_cycle_statements`. Old docs and the Credit page may use the old names."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glossary",
+      "title": "Glossary",
+      "blocks": [
+        {
+          "type": "glossary"
+        }
+      ]
+    },
+    {
+      "id": "readcode",
+      "title": "Read the code in this order",
+      "blocks": [
+        {
+          "type": "readOrder",
+          "items": [
+            {
+              "path": "lenden/cmd/db/sql/schema.sql",
+              "why": "lines 430–468: the `ledger_entries` table and its comments. The whole model."
+            },
+            {
+              "path": "lenden/cmd/services/ledger/types.go",
+              "why": "entry types, signs (`Debit`, `Credit`), `ReferenceIDFor`."
+            },
+            {
+              "path": "lenden/cmd/services/ledger/writer.go",
+              "why": "`WriteInTx`, the source-key helpers, `StampReferenceID`."
+            },
+            {
+              "path": "lenden/cmd/db/sql/queries/ledger.sql",
+              "why": "insert with ON CONFLICT, the statement list with the TDS rule, sums, opening, fill and stamp."
+            },
+            {
+              "path": "lenden/cmd/services/paymentmode/loan/loan.go",
+              "why": "`Pay` and `AddBalance`: claim the key, move money, fill the line."
+            },
+            {
+              "path": "lenden/cmd/services/payment/service.go",
+              "why": "split payment (`:1323`–`:1414`), refund (`:595`), charge (`:685`), stamp (`:2431`)."
+            },
+            {
+              "path": "lenden/cmd/services/ledger/service.go",
+              "why": "`Statement`: opening line, TDS merge, summary."
+            },
+            {
+              "path": "lenden/cmd/services/ledger/particulars.go",
+              "why": "every sentence."
+            },
+            {
+              "path": "lenden/cmd/services/ledger/backfill.go",
+              "why": "how stored sentences are rebuilt (with `walk.go`, `backfill_job.go`)."
+            },
+            {
+              "path": "karyalay/utils/payment-ledger.ts",
+              "why": "the screen's request, defaults, links, totals and CSV export."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ask",
+      "title": "Who to ask",
+      "blocks": [
+        {
+          "type": "people",
+          "caption": "From git history on `origin/staging` since June 2026 (commit counts). Git usernames: map them to people yourself.",
+          "rows": [
+            {
+              "area": "lenden ledger package, sentences, backfill",
+              "who": "nehaairiq / Neha (52), amishanegicodes (23), ashugupta-cto (8), Chirag Kaushik (3)"
+            },
+            {
+              "area": "karyalay Payment Ledger screen",
+              "who": "akashtenguria-ai (27), nehaairiq (15), mridulshukla07 (12), amishanegicodes (10)"
+            },
+            {
+              "area": "aarakshan → lenden calls",
+              "who": "nehaairiq (24), ashugupta-cto / ashu gupta (15), amishanegicodes (5), vedant-tech (5)"
+            },
+            {
+              "area": "Original ledger (Aug 2026)",
+              "who": "amishanegicodes"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "open",
+      "title": "Open questions",
+      "blocks": [
+        {
+          "type": "list",
+          "items": [
+            "Has the particulars backfill been run on staging or production, and was it before or after the 3–4 Dec fee sentences? Its status is kept only in memory.",
+            "Should the backfill learn the fee sentences and CHEQUE_REJECTION before it is run again?",
+            "How many lenden instances run in production? That decides whether the backfill's “already running” guard means anything.",
+            "COMMISSION and REVERSAL are mapped but nothing writes them. Are they retired, or still expected from somewhere outside these repos?",
+            "Is an agent-facing statement planned for gaganyan, or is karyalay the agent's ledger for good?",
+            "There is no design doc for the ledger itself. The only plan is `docs/superpowers/plans/2026-11-16-ledger-particulars.md`, which covers the sentences only."
+          ]
+        }
+      ]
+    }
+  ]
+}
